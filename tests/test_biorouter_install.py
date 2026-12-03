@@ -10,7 +10,7 @@ Everything runs in an isolated profile (`BIOROUTER_PATH_ROOT` and `HOME` under -
 1. `biorouter extension install <bundle>`, then `biorouter extension list` shows it.
 2. `biorouterd agent` starts with a secret and a user action key made for this run (its SHA-256
    on stdin, as the desktop does). The key lives only in this process's memory.
-3. `POST /agent/start`, then `GET /agent/tools` lists the twelve `opencomputeruseagent__` tools.
+3. `POST /agent/start`, then `GET /agent/tools` lists the twelve tools under the installed extension ID.
 4. Real turns over `/reply` with a scripted OpenAI compatible model (never `/agent/call_tool`,
    where a card cannot surface): the card appears in the session's stream, an answer without
    `X-User-Action` gets 403, and the proven answer reaches the extension.
@@ -37,7 +37,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "opencomputeruseagent"
+LEGACY_ID = "opencomputeruseagent"
+EXTENSION_IDS = (LEGACY_ID, "biorouter-open-computer-use")
 DENY, ALLOW = "Don't allow", "Allow looking and acting"
 
 
@@ -55,6 +56,7 @@ class Run:
         self.user_key = secrets.token_hex(32)
         self.port, self.model_port = free_port(), free_port()
         self.procs = []
+        self.removal_id = None
         self.results = {"checks": {}}
 
     def check(self, name, ok, detail=None):
@@ -141,12 +143,36 @@ class Run:
         install = str(self.root / "br-root")
         return [r.strip() for r in rows if install in r and ("/ocu" in r or "Open Computer Use Agent" in r)]
 
+    def extension_inventory(self):
+        listed = self.cli("extension", "list", "--format", "json")
+        detail = (listed.stdout + listed.stderr)[-800:]
+        if listed.returncode != 0:
+            return None, detail
+        try:
+            rows = json.loads(listed.stdout)
+        except ValueError:
+            return None, detail
+        if not isinstance(rows, list) or not all(
+            isinstance(row, dict) and isinstance(row.get("name"), str) for row in rows
+        ):
+            return None, detail
+        return [row for row in rows if row["name"] in EXTENSION_IDS], detail
+
     def main(self):
         bundle = Path(self.args.bundle).resolve()
         installed = self.cli("extension", "install", str(bundle))
-        self.check("install", installed.returncode == 0, (installed.stdout + installed.stderr)[-800:])
-        listed = self.cli("extension", "list")
-        self.check("listed and enabled", NAME in listed.stdout, listed.stdout[-800:])
+        if not self.check("install", installed.returncode == 0, (installed.stdout + installed.stderr)[-800:]):
+            return
+        rows, detail = self.extension_inventory()
+        if not self.check("listed and enabled", rows is not None and len(rows) == 1
+                          and rows[0].get("enabled") is True, detail):
+            return
+        extension_id = rows[0]["name"]
+        # Older inventories omit removal_id and use the sole legacy name for both operations.
+        removal_id = rows[0].get("removal_id", extension_id)
+        if not self.check("legacy removal ID", removal_id == LEGACY_ID, rows[0]):
+            return
+        self.removal_id = removal_id
         logs = self.root / "logs"
         logs.mkdir(exist_ok=True)
         self.procs.append(subprocess.Popen([sys.executable, str(ROOT / "tests/fake_openai.py"), str(self.model_port),
@@ -170,10 +196,10 @@ class Run:
         if not self.check("session started", status == 200, started):
             return
         session = started["id"]
-        status, tools = self.http("GET", f"/agent/tools?session_id={session}&extension_name={NAME}", timeout=120)
+        status, tools = self.http("GET", f"/agent/tools?session_id={session}&extension_name={extension_id}", timeout=120)
         names = sorted(t.get("name") for t in tools) if isinstance(tools, list) else tools
         self.check("twelve tools through Biorouter", isinstance(names, list) and len(names) == 12
-                   and all(n.startswith(NAME + "__") for n in names), names)
+                   and all(n.startswith(extension_id + "__") for n in names), names)
 
         answers = {}
         app = self.args.app
@@ -192,7 +218,7 @@ class Run:
             if answers["odd"][0] == 400:
                 answers["odd_then_deny"] = self.answer(sess, card, DENY)
 
-        cards, results = self.turn(session, f'CALL {NAME}__get_app_state {{"app": "{app}"}}', odd)
+        cards, results = self.turn(session, f'CALL {extension_id}__get_app_state {{"app": "{app}"}}', odd)
         status = answers.get("odd", [0])[0]
         self.check("an answer outside the offered labels never grants access (delivered and refused, "
                    "or refused by Biorouter)", len(cards) == 1 and status in (200, 400), answers.get("odd"))
@@ -204,8 +230,8 @@ class Run:
             time.sleep(0.5)
             answers["batch"] = self.answer(sess, card, DENY)
 
-        batch = json.dumps([[f"{NAME}__click", {"app": app, "element_index": "0"}],
-                            [f"{NAME}__type_text", {"app": app, "text": "x"}]])
+        batch = json.dumps([[f"{extension_id}__click", {"app": app, "element_index": "0"}],
+                            [f"{extension_id}__type_text", {"app": app, "text": "x"}]])
         cards, results = self.turn(session, f"CALLS {batch}", deny)
         joined = " ".join(results)
         self.check("a batch of two actions raises one card and refuses the second action",
@@ -220,7 +246,7 @@ class Run:
             answers["proven"] = self.answer(sess, card, self.args.answer_value)
             answers["second"] = self.answer(sess, card, ALLOW)
 
-        cards, results = self.turn(session, f'CALL {NAME}__get_app_state {{"app": "{app}"}}', on_card)
+        cards, results = self.turn(session, f'CALL {extension_id}__get_app_state {{"app": "{app}"}}', on_card)
         time.sleep(1)
         self.check("one card in the chat's stream", len(cards) == 1, cards)
         if cards:
@@ -238,10 +264,10 @@ class Run:
         else:
             self.check("allowed call returns the app state", f"App={app}" in joined or "App=" in joined, joined[:600])
 
-        cards, results = self.turn(session, f'CALL {NAME}__get_app_state {{"app": "Biorouter"}}', lambda s, c: None)
+        cards, results = self.turn(session, f'CALL {extension_id}__get_app_state {{"app": "Biorouter"}}', lambda s, c: None)
         self.check("Biorouter's own app refused without a card", not cards and "Biorouter itself" in " ".join(results),
                    " ".join(results)[:400])
-        cards, results = self.turn(session, f'CALL {NAME}__press_key {{"app": "{app}", "key": "cmd+v"}}',
+        cards, results = self.turn(session, f'CALL {extension_id}__press_key {{"app": "{app}", "key": "cmd+v"}}',
                                    lambda s, c: None)
         self.check("paste chord refused without a card", not cards and "Copy, cut and paste" in " ".join(results),
                    " ".join(results)[:400])
@@ -261,10 +287,18 @@ class Run:
             except subprocess.TimeoutExpired:
                 process.kill()
         time.sleep(2)
-        removed = self.cli("extension", "remove", NAME, "--purge")
-        install_dirs = list((self.root / "br-root").rglob(f"extensions/{NAME}"))
-        self.check("remove --purge", removed.returncode == 0 and not [d for d in install_dirs if d.exists()],
-                   (removed.stdout + removed.stderr)[-400:])
+        removed = self.cli("extension", "remove", self.removal_id, "--purge") if self.removal_id else None
+        rows, detail = self.extension_inventory()
+        self.check("neither installed ID remains after purge", rows == [], detail)
+        install_dirs = [
+            directory
+            for extension_id in EXTENSION_IDS
+            for directory in (self.root / "br-root").rglob(f"extensions/{extension_id}")
+            if directory.exists() or directory.is_symlink()
+        ]
+        self.check("remove --purge", removed is not None and removed.returncode == 0 and not install_dirs,
+                   {"output": (removed.stdout + removed.stderr)[-400:] if removed else None,
+                    "remaining_paths": [str(directory) for directory in install_dirs]})
         self.check("no helper left running", not self.helpers(), self.helpers())
         self.results["passed"] = all(c["ok"] for c in self.results["checks"].values())
         (self.root / "logs").mkdir(exist_ok=True)
