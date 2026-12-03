@@ -1,9 +1,81 @@
-OpenComputerUseAgent
+Open Computer Use for Biorouter
 Copyright 2026 Baranzini Lab, University of California, San Francisco
 
 Licensed under the Apache License, Version 2.0.
 
-This product includes Open Computer Use 1.1.5 (MIT, Copyright (c) 2026 Leo),
-which includes code derived from Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.)
-and yabai (MIT, Copyright (c) 2019 Åsmund Vikane). Their licences are in
-vendor/open-computer-use/NOTICE and vendor/open-computer-use/LICENSE.
+The helper is Open Computer Use 1.1.5, vendored unmodified under
+vendor/open-computer-use/source/ and changed at build time by the 13 patches in
+vendor/open-computer-use/patches/. The full licence texts of Open Computer Use,
+Cua Driver and yabai are in vendor/open-computer-use/LICENSE and
+vendor/open-computer-use/NOTICE, which every helper payload also carries. The
+full licence text of Go, whose runtime and standard library are compiled into
+the Linux and Windows helpers, is at the end of this file. The wrapper is
+standard library Python and installs no package.
+
+Components
+
+This extension copies from, bundles, launches or depends on the components
+below, as each one's first line says. Each keeps its own copyright and licence.
+
+* Open Computer Use, version 1.1.5, bundled with changes
+  https://github.com/iFurySt/open-computer-use
+  Copyright (c) 2026 Leo
+  Licence: MIT
+  Credit: Leo
+  pristine source vendored at commit 8ec5cdbc with 13 local patches (patch revision ocua-3), built for five targets
+
+* Cua Driver, commit b8a0f32, bundled with changes
+  https://github.com/trycua/cua
+  Copyright (c) 2025 Cua AI, Inc.
+  Licence: MIT
+  Credit: Cua AI, Inc.
+  code inside Open Computer Use (the macOS SkyLight event bridge and target-only activation record)
+
+* yabai, commit dd84572, bundled with changes
+  https://github.com/asmvik/yabai
+  Copyright (c) 2019 Åsmund Vikane
+  Licence: MIT
+  Credit: Åsmund Vikane
+  code inside Open Computer Use (the macOS focus-without-raise and make-key-window event records)
+
+* Go, version 1.26.8, bundled
+  https://github.com/golang/go
+  Copyright 2009 The Go Authors.
+  Licence: BSD-3-Clause
+  Credit: The Go Authors
+  the Go runtime and standard library, compiled into the win32-x64, linux-x64 and linux-arm64 helpers
+
+Licence of Go 1.26.8 (https://github.com/golang/go/blob/go1.26.8/LICENSE)
+
+Copyright 2009 The Go Authors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following disclaimer
+in the documentation and/or other materials provided with the
+distribution.
+   * Neither the name of Google LLC nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Sources, data and services, and the people behind them: the "Provenance and
+credits" section of README.md.
+
+Curated and organized by Wanjun Gu, Baranzini Lab, UCSF.

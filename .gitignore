@@ -7,6 +7,7 @@ __pycache__/
 /build-*/
 /dist/
 *.brxt
+!/extensions/opencomputeruseagent.brxt
 .DS_Store
 # The vendored tree is tracked whole, whatever its own ignore rules say.
 !vendor/open-computer-use/source/**

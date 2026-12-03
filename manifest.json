@@ -1,10 +1,15 @@
 {
   "name": "opencomputeruseagent",
-  "display_name": "Open Computer Use Agent",
+  "display_name": "Open Computer Use for Biorouter",
   "description": "A fallback for desktop control on computers and apps that Biorouter Copilot does not support, built on Open Computer Use. macOS 14 or later, Windows x64, and Linux on X11.",
   "version": "0.1.2",
   "entry_point": "opencomputeruseagent.py",
   "repository": "https://github.com/BaranziniLab/OpenComputerUseAgent",
   "tools_count": 12,
-  "env_vars": []
+  "env_vars": [],
+  "credits": {
+    "origin": "adapted",
+    "line": "Adapted from Open Computer Use by Leo (MIT) and 2 more.",
+    "curated_by": "Curated and organized by Wanjun Gu, Baranzini Lab, UCSF."
+  }
 }
