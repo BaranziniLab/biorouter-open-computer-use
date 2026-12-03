@@ -1,9 +1,9 @@
-# Open Computer Use Agent
+# Open Computer Use for Biorouter
 
 A fallback for desktop control on computers and apps that Biorouter Copilot does not support,
 built on Open Computer Use. macOS 14 or later, Windows x64, and Linux on X11.
 
-Current version: **0.1.2**
+Current version: **0.1.3**
 
 This is a Biorouter extension (`.brxt`). It is **not** Biorouter Copilot and does not replace it.
 Biorouter Copilot is built into Biorouter and should be your first choice. Install this extension
@@ -13,7 +13,7 @@ only when Biorouter Copilot cannot help on your computer or with a particular ap
 
 Try Biorouter Copilot first. Use this fallback in the cases below.
 
-| Situation | Biorouter Copilot (built in) | Open Computer Use Agent (this extension) |
+| Situation | Biorouter Copilot (built in) | Open Computer Use for Biorouter (this extension) |
 |---|---|---|
 | Linux with at-spi2-core older than 2.52 (Ubuntu 22.04, Debian 12, RHEL and Rocky 9) | Reports `unsupported_environment` | Works through the distro's own Python AT-SPI bridge. Tested on Ubuntu 22.04, Debian 12, Rocky 9 and Ubuntu 24.04 in an X11 session (Xvfb with openbox); full GNOME and KDE sessions are not measured yet. |
 | An app whose controls Biorouter Copilot cannot read or operate (older toolkits, some proprietary apps) | May fail or return no usable elements | A different accessibility engine. It sometimes works where the built in one does not. |
@@ -78,7 +78,7 @@ Windows and Linux need no permission grant.
 
 Ask in plain language, for example:
 
-- "Biorouter Copilot says this computer is not supported. Use Open Computer Use Agent to open the
+- "Biorouter Copilot says this computer is not supported. Use Open Computer Use for Biorouter to open the
   settings dialog in gedit and turn on line numbers."
 - "Read the values in the second table of the LabWare window."
 - "Fill the sample ID field in the instrument app with 2026-0417 and press Apply."
@@ -222,10 +222,36 @@ fixtures/                      the GTK, AppKit and WinForms test apps
 tests/                         unit tests, protocol tests and the fixture drives
 ```
 
+## Provenance and credits
+
+Adapted from Open Computer Use by Leo (MIT) and 2 more.
+
+Includes text or code from the sources below, changed for Biorouter. Their licences and copyright lines ship with it.
+
+### Sources
+
+| Source | Version or commit | Licence | Credit and people | Use and what |
+| --- | --- | --- | --- | --- |
+| [Open Computer Use](https://github.com/iFurySt/open-computer-use) | version 1.1.5 | MIT | Leo; people: Affan Ahmed, draplater, tisfeng, 陈伟记, Hui701, usoon.xu, Beeven Yip, Aikins Laryea, AbdullahPesteli, chidev, zhx8702, xuyusong.0505, Yi, JohanSardar, Joylei Y.c, Creatinemonster, bhy7777, Camille Clayton, Aaron Hammer, Kapish14, kogekiplay, Dustin Yuchen Teng | bundled with changes: pristine source vendored at commit 8ec5cdbc with 13 local patches (patch revision ocua-3), built for five targets; its own sources: Cua Driver, yabai |
+| [Cua Driver](https://github.com/trycua/cua) | commit b8a0f32 | MIT | Cua AI, Inc.; people: ddupont, cua, Francesco Bonacci, hippoley | bundled with changes: code inside Open Computer Use (the macOS SkyLight event bridge and target-only activation record) |
+| [yabai](https://github.com/asmvik/yabai) | commit dd84572 | MIT | Åsmund Vikane | bundled with changes: code inside Open Computer Use (the macOS focus-without-raise and make-key-window event records) |
+| [Go](https://github.com/golang/go) | version 1.26.8 | BSD-3-Clause | The Go Authors | bundled: the Go runtime and standard library, compiled into the win32-x64, linux-x64 and linux-arm64 helpers |
+
+Changes for Biorouter: Open Computer Use 1.1.5 vendored at 8ec5cdbc and changed by 13 local patches (vendor/open-computer-use/patches/), built for five targets; the extension around it is the lab's.
+
+### Contributors
+
+- Wanjun Gu, Baranzini Lab, UCSF: author
+
+The copyright lines and licences of the components above are in `NOTICE`.
+
+Curated and organized by Wanjun Gu, Baranzini Lab, UCSF.
+
 ## License
 
 Apache License 2.0 (see `LICENSE`). The bundled Open Computer Use is MIT licensed and includes
-code derived from Cua Driver and yabai, both MIT; see `NOTICE` and `vendor/open-computer-use/`.
+code derived from Cua Driver and yabai, both MIT. The Linux and Windows helpers contain the Go
+runtime and standard library (BSD-3-Clause). See `NOTICE` and `vendor/open-computer-use/`.
 
 ## Authors
 
