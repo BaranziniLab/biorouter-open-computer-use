@@ -5,7 +5,7 @@ import time
 import pytest
 
 from conftest import SESSION_ENV, needs_posix, write_payload
-from opencomputeruseagent import consent, guard, host
+from opencomputeruseagent import DISPLAY_NAME, consent, dispatch, framing, guard, host
 from opencomputeruseagent.desktop_lock import DesktopLock
 from opencomputeruseagent.dispatch import CANCELLED_CALL, OVERLAP_REFUSAL, Dispatcher
 
@@ -46,7 +46,11 @@ class Rig:
 
 
 @pytest.fixture
-def rig(tmp_path, pass_fake_variables):
+def rig(tmp_path, pass_fake_variables, monkeypatch):
+    monkeypatch.setattr(dispatch, "linux_checks", lambda *args: {
+        "missing_session_variables": [], "missing_packages": [],
+    })
+    monkeypatch.setattr(dispatch, "run_cli", lambda *args, **kwargs: (0, '{"state":"ready"}', ""))
     made = []
 
     def make(**kwargs):
@@ -67,7 +71,7 @@ def test_one_card_then_look_and_act(rig):
     state = r.call("get_app_state", {"app": "Editor"})
     assert not state.get("isError"), text(state)
     assert text(state).startswith('[Content read from the app "Editor"')
-    assert any(b["type"] == "image" for b in state["content"])
+    assert not any(b["type"] == "image" for b in state["content"])
     clicked = r.call("click", {"app": "Editor", "element_index": "0"})
     assert not clicked.get("isError"), text(clicked)
     assert len(r.cards) == 1 and r.lock.held
@@ -88,6 +92,26 @@ def test_a_failed_action_needs_a_new_look(rig):
     assert again["isError"] and "Run get_app_state" in text(again)
 
 
+def test_unidentified_state_withholds_content_and_invalidates_an_old_observation(rig, monkeypatch):
+    r = rig()
+    app = {"app": "Editor"}
+    assert not r.call("get_app_state", app).get("isError")
+    monkeypatch.setattr(r.d.helper, "call_tool", lambda *args, **kwargs: framing.text_result("unidentified content"))
+    result = r.call("get_app_state", app)
+    assert result["isError"] and "unidentified content" not in text(result)
+    assert "Run get_app_state" in text(r.call("click", dict(app, element_index="0")))
+
+
+def test_action_acknowledgement_still_requires_a_fresh_observation(rig, monkeypatch):
+    r = rig()
+    assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
+    monkeypatch.setattr(r.d.helper, "call_tool", lambda *args, **kwargs: framing.text_result("ok"))
+    args = {"app": "Editor", "element_index": "0"}
+    result = r.call("click", args)
+    assert not result.get("isError") and "The action completed" in text(result)
+    assert r.call("click", args)["isError"]
+
+
 def test_biorouters_own_window_is_withheld(rig):
     r = rig(own_pids=(4242,))
     result = r.call("get_app_state", {"app": "Editor"})
@@ -106,29 +130,73 @@ def test_naming_biorouter_is_refused_before_any_card(rig):
 
 
 def test_list_apps_leaves_out_biorouter_and_prompts(rig):
-    r = rig(own_pids=(7,), FAKE_LIST="Biorouter -- biorouter [running, pid=7, window=Chat]|gedit -- gedit [running, pid=8, window=Doc]|gcr-prompter -- gcr-prompter [running, pid=9, window=Unlock]")
+    r = rig(own_pids=(7,), FAKE_LIST="Other Chat -- Other Chat [running, pid=7, window=Private]|"
+            "gedit -- gedit [running, pid=8, window=Doc]|"
+            "Keychain Access -- Keychain Access [running, pid=9, window=Unlock]|Unrecognized output")
     listed = text(r.call("list_apps"))
-    assert "gedit" in listed and "Biorouter" not in listed.split("]\n", 1)[-1] and "gcr-prompter" not in listed
+    assert "gedit" in listed and "Other Chat" not in listed
+    assert "Keychain Access" not in listed and "Unrecognized output" not in listed
 
 
 def test_display_capture_is_refused_and_window_capture_checked(rig):
     r = rig(own_pids=(7,))
     assert "Whole display capture" in text(r.call("screen_capture", {}))
     assert "Whole display capture" in text(r.call("screen_capture", {"display": 0}))
+    r.d.target = "darwin-arm64"
     ok = r.call("screen_capture", {"window_title": "Doc"})
     assert not ok.get("isError") and any(b["type"] == "image" for b in ok["content"])
 
 
 def test_capture_of_an_own_window_is_refused(rig):
-    r = rig(own_pids=(7,), FAKE_CAPTURE_TARGET='{"title": "Biorouter", "app": "Biorouter", "pid": 7}')
+    r = rig(own_pids=(7,), FAKE_CAPTURE_TARGET='{"id": 1, "title": "Biorouter", "app": "Biorouter", "pid": 7}')
+    r.d.target = "darwin-arm64"
     refused = r.call("screen_capture", {"window_title": "Biorouter"})
     assert refused["isError"] and "Biorouter itself" in text(refused)
+
+
+@pytest.mark.parametrize("target", ["linux-x64", "win32-x64"])
+def test_composited_window_capture_is_refused_before_asking(rig, target):
+    r = rig()
+    r.d.target = target
+    result = r.call("screen_capture", {"window_title": "Doc"})
+    assert result["isError"] and "can include other apps" in text(result)
+    assert r.cards == [] and r.d.helper is None
+
+
+@pytest.mark.parametrize("actual", [{}, {"app": "Biorouter", "pid": 7, "id": 3},
+                                   {"app": "Editor", "pid": 42, "id": 4}])
+def test_capture_rechecks_identity_before_returning_pixels(rig, actual):
+    r = rig()
+    r.d.target = "darwin-arm64"
+    answers = iter([
+        framing.text_result(json.dumps({"target": {"app": "Editor", "pid": 42, "id": 3}})),
+        {"content": [{"type": "text", "text": json.dumps({"target": actual})},
+                     {"type": "image", "data": "fixture image"}]},
+    ])
+    r.d._helper_for = lambda session: type("Helper", (), {"call_tool": lambda *a, **kw: next(answers)})()
+    result = r.call("screen_capture", {"window_title": "Doc"})
+    assert result["isError"] and all(block["type"] != "image" for block in result["content"])
 
 
 def test_topology_listing_drops_own_windows(rig):
     r = rig(own_pids=(7,), FAKE_CAPTURE_TARGET='{"title": "Chat", "app": "Biorouter", "pid": 7}')
     listed = text(r.call("screen_capture", {"list_only": True}))
     assert '"pid": 7' not in listed
+
+
+def test_title_listing_drops_unidentified_windows(rig):
+    r = rig(FAKE_CAPTURE_TARGET='{"title": "Unidentified window", "index": 0}')
+    listed = text(r.call("screen_capture", {"list_only": True, "window_title": "Window"}))
+    assert "Unidentified window" not in listed and '"target"' not in listed
+
+
+def test_helper_password_error_keeps_only_the_refusal_code(rig, monkeypatch):
+    r = rig()
+    assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
+    monkeypatch.setattr(r.d.helper, "call_tool",
+                        lambda *a, **kw: framing.error_result("password_field: private details"))
+    result = r.call("type_text", {"app": "Editor", "text": "example"})
+    assert result["isError"] and text(result) == "password_field: Ask the person to enter their password."
 
 
 def test_terminals_are_look_and_click_only(rig):
@@ -234,14 +302,36 @@ def test_setup_status_answers_in_json_when_a_check_fails(rig, monkeypatch):
     r = rig()
 
     def broken():
-        raise RuntimeError("a check broke")
+        raise RuntimeError("secret diagnostic")
 
     monkeypatch.setattr(r.d, "question_refusal", broken)
     result = r.call("setup_status")
     status = json.loads(text(result))
     assert result["isError"] is True
     assert status["ready"] is False and status["supported"] is False
-    assert "a check broke" in status["error"] and status["extension"]["name"] == "Open Computer Use Agent"
+    assert "secret diagnostic" not in text(result) and status["extension"]["name"] == DISPLAY_NAME
+
+
+def test_setup_status_only_returns_known_readiness_fields(rig, monkeypatch):
+    r = rig()
+    out = json.dumps({"state": "ready", "accessibility": True, "message": "secret diagnostic",
+                      "private": "secret diagnostic", "screen_recording": "secret diagnostic"})
+    monkeypatch.setattr(dispatch, "run_cli", lambda *a, **kw: (0, out, "secret diagnostic"))
+    report = text(r.call("setup_status"))
+    assert "secret diagnostic" not in report
+    status = json.loads(report)
+    assert status["ready"] is True
+    assert status["doctor"]["accessibility"] is True
+
+
+def test_setup_tools_reject_arguments_and_serve_onboarding(rig):
+    r = rig()
+    result = r.call("setup_status", {"unused": True})
+    assert result["isError"]
+    r.d.target = "darwin-arm64"
+    r.d.environ["BIOROUTER_SERVE_UI"] = "1"
+    result = r.call("open_permission_setup")
+    assert result["isError"] and text(result) == consent.SERVE_REFUSAL
 
 
 def test_setup_status_reports_an_unwritable_executable_in_json(rig, monkeypatch):

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from opencomputeruseagent import __version__
+from opencomputeruseagent import DISPLAY_NAME, __version__
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -22,13 +22,17 @@ ALLOW = {"action": "accept", "content": {"access": consent.LOOK_AND_ACT}}
 @pytest.fixture
 def install(tmp_path):
     root = make_install(tmp_path / "install")
+    # These protocol tests exercise only the wrapper and fake helper.
+    guard_source = root / "src/opencomputeruseagent/guard.py"
+    with guard_source.open("a", encoding="utf-8") as source:
+        source.write("\nsecure_input_enabled = lambda: False\n")
     write_payload(root, target=TARGET, fake_env={"FAKE_MODE": "honor_cancel", "FAKE_DELAY": "0.2"})
     return root
 
 
 @pytest.fixture
 def env(tmp_path):
-    environ = dict(os.environ)
+    environ = {"PYTHONDONTWRITEBYTECODE": "1", "PATH": os.defpath}
     environ.update(SESSION_ENV)
     environ["HOME"] = str(tmp_path / "home")  # the desktop lock lives under HOME
     environ.pop("BIOROUTER_SERVE_UI", None)
@@ -41,7 +45,7 @@ def test_initialize_and_twelve_tools(install, env):
         init = client.initialize
         assert init["protocolVersion"] == "2025-03-26"
         assert init["serverInfo"]["name"] == "opencomputeruseagent" and init["serverInfo"]["version"] == __version__
-        assert init["instructions"].startswith("Open Computer Use Agent is a fallback for desktop control.")
+        assert init["instructions"].startswith(f"{DISPLAY_NAME} is a fallback for desktop control.")
         listed = client.request("tools/list", {})["tools"]
         assert len(listed) == 12
         assert {t["name"]: t["annotations"]["readOnlyHint"] for t in listed}["get_app_state"] is True

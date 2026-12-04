@@ -4,7 +4,7 @@ import sys
 
 def main():
     if sys.version_info < (3, 9):
-        sys.stderr.write("Open Computer Use Agent needs Python 3.9 or later.\n")
+        sys.stderr.write("Open Computer Use for Biorouter needs Python 3.9 or later.\n")
         raise SystemExit(1)
     from .server import run_stdio
 

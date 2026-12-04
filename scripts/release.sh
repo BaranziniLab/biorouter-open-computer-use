@@ -1,5 +1,5 @@
 #!/bin/bash
-# Cut an Open Computer Use Agent release on the release Mac, one phase at a time or all at once.
+# Cut an Open Computer Use for Biorouter release on the release Mac, one phase at a time or all at once.
 #
 #   scripts/release.sh all 0.1.0        # bump, payloads, sign, verify, then a DRAFT release
 #   scripts/release.sh bump 0.1.0       # write the version everywhere it lives
@@ -18,7 +18,7 @@ cd "$ROOT"
 PHASE=${1:-}
 VERSION=${2:-}
 DIST="$ROOT/dist"
-REPO="BaranziniLab/OpenComputerUseAgent"
+REPO="BaranziniLab/biorouter-open-computer-use"
 die() { echo "release: $*" >&2; exit 1; }
 log() { echo "== $*"; }
 [ -n "$PHASE" ] && [ -n "$VERSION" ] || die "usage: scripts/release.sh <phase> <X.Y.Z>"
@@ -87,8 +87,8 @@ phase_draft() {
   [ "$(cat "$DIST/source_commit" 2>/dev/null)" = "$sha" ] || die "the artifacts were not built from $sha; run verify again"
   gh run list --repo "$REPO" --workflow ci.yml --commit "$sha" --status success --json databaseId --jq 'length' \
     | grep -qv '^0$' || die "no green CI run for $sha"
-  gh release create "v$VERSION" --repo "$REPO" --draft --target "$sha" --title "OpenComputerUseAgent v$VERSION" \
-    --notes "Open Computer Use Agent $VERSION (Open Computer Use $(python3 -c "import json; print(json.load(open('vendor/open-computer-use/pin.json'))['upstream_version'])"), patches $(python3 -c "import json; print(json.load(open('vendor/open-computer-use/pin.json'))['patch_revision'])"))." \
+  gh release create "v$VERSION" --repo "$REPO" --draft --target "$sha" --title "Open Computer Use for Biorouter v$VERSION" \
+    --notes "Open Computer Use for Biorouter $VERSION (Open Computer Use $(python3 -c "import json; print(json.load(open('vendor/open-computer-use/pin.json'))['upstream_version'])"), patches $(python3 -c "import json; print(json.load(open('vendor/open-computer-use/pin.json'))['patch_revision'])"))." \
     "$DIST/opencomputeruseagent.brxt" "$DIST/opencomputeruseagent-$VERSION.brxt" "$DIST/SHA256SUMS" "$DIST/provenance.json"
   log "draft created; record the macOS live drive (scripts/macos_live_drive.py), then: scripts/release.sh publish $VERSION"
 }

@@ -18,29 +18,29 @@ from . import BUNDLE_IDENTIFIER
 Facts = namedtuple("Facts", "name bundle_id pid")
 
 OWN_REFUSAL = (
-    "That is Biorouter itself, or this extension's own helper. Open Computer Use Agent never looks "
+    "That is Biorouter itself, or this extension's own helper. Open Computer Use for Biorouter never looks "
     "at or controls those windows, because they show other chats and Biorouter's own approval "
     "controls. For a web page use the browser tools where this chat offers them; otherwise ask "
     "the person."
 )
 SECURITY_PROMPT_REFUSAL = (
     "That is a system security or password prompt, a password store or a notification centre. "
-    "Open Computer Use Agent never looks at or controls those; ask the person to answer it "
+    "Open Computer Use for Biorouter never looks at or controls those; ask the person to answer it "
     "themselves."
 )
 SECURE_INPUT_REFUSAL = (
     "A password field somewhere on this computer holds the keyboard right now (secure keyboard "
-    "input), so Open Computer Use Agent will not send keys or text. Ask the person to finish or "
+    "input), so Open Computer Use for Biorouter will not send keys or text. Ask the person to finish or "
     "close it."
 )
 TERMINAL_REFUSAL = (
     "That app is a terminal. Typing, keys, drops or menu actions there would run commands outside "
     "Biorouter's own shell tools, their permission mode and folder access, so Open Computer Use "
-    "Agent only looks, clicks and scrolls there. Use the shell tools for commands, or ask the "
+    "for Biorouter only looks, clicks and scrolls there. Use the shell tools for commands, or ask the "
     "person."
 )
 PRIVACY_SETTINGS_REFUSAL = (
-    "That is a privacy, security, users or sign-in settings page. Open Computer Use Agent can look "
+    "That is a privacy, security, users or sign-in settings page. Open Computer Use for Biorouter can look "
     "at it but never changes it; tell the person what to change."
 )
 CLIPBOARD_REFUSAL = (
@@ -221,7 +221,7 @@ class Identity:
             base = _norm(root).rstrip("/")
             if norm == base or norm.startswith(base + "/"):
                 return True
-        return any(norm.startswith(_norm(path)) for path in self.helper_paths)
+        return any(norm.startswith(_norm(path).rstrip("/") + "/") for path in self.helper_paths)
 
     def owns(self, facts):
         return self.owns_pid(facts.pid) or is_own_bundle(facts) or _base_name(facts.name) in OWN_NAMES
@@ -265,11 +265,17 @@ def secret_kinds(text):
     return kinds
 
 
+def redact_secrets(text):
+    for _, pattern in SECRET_PATTERNS:
+        text = pattern.sub("[redacted secret]", text)
+    return text
+
+
 def secret_refusal(text):
     kinds = secret_kinds(text)
     if not kinds:
         return None
-    return (f"This text looks like a secret ({', '.join(kinds)}), so Open Computer Use Agent will not "
+    return (f"This text looks like a secret ({', '.join(kinds)}), so Open Computer Use for Biorouter will not "
             "type it into an app. Ask the person to enter it themselves.")
 
 
@@ -309,7 +315,7 @@ def secure_input_enabled():
         return False
 
 
-HEADER = re.compile(r"^App=(?P<app>.*) \(pid (?P<pid>\d+)\)\s*$")
+HEADER = re.compile(r"^App=(?P<app>.+) \(pid (?P<pid>[0-9]{1,10})\)\s*$")
 WINDOW = re.compile(r'^Window: "(?P<title>.*)", App: (?P<name>.*?)\.?\s*$')
 
 
@@ -326,19 +332,22 @@ def facts_from_state(text):
             window = WINDOW.match(lines[index + 1])
             if window:
                 name, title = window.group("name"), window.group("title")
-        bundle = reference if "." in reference and " " not in reference and reference != name else None
+        bundle = reference if "." in reference and " " not in reference and not reference.lower().endswith(".exe") else None
         return Facts(name, bundle, pid), title
     return None, None
 
 
-LIST_LINE = re.compile(r"^(?P<name>.*?) (?:—|--) (?P<id>\S+) \[(?P<markers>.*)\]\s*$")
+LIST_LINE = re.compile(r"^(?P<name>.+?) (?:\u2014|--) (?P<id>.+?) \[(?P<markers>.*)\]\s*$")
 
 
 def facts_from_list_line(line):
     match = LIST_LINE.match(line.strip())
     if not match:
         return None
-    pid_match = re.search(r"pid=(\d+)", match.group("markers"))
+    markers = match.group("markers")
+    pid_match = re.match(r"running, pid=([0-9]{1,10})(?:,|$)", markers)
+    if markers.startswith("running, pid=") and pid_match is None:
+        return None
     identifier = match.group("id")
     bundle = identifier if "." in identifier else None
     return Facts(match.group("name"), bundle, int(pid_match.group(1)) if pid_match else 0)

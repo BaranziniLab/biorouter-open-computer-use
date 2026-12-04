@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from . import SERVER_NAME, __version__, tools
+from . import DISPLAY_NAME, SERVER_NAME, __version__, tools
 from .consent import CARD_TIMEOUT
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -43,7 +43,7 @@ class Server:
 
     # -- output -----------------------------------------------------------
     def send(self, message):
-        line = json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n"
+        line = json.dumps(message, separators=(",", ":"), ensure_ascii=True) + "\n"
         with self._write_lock:
             self.writer.write(line)
             self.writer.flush()
@@ -75,7 +75,7 @@ class Server:
                     raise ClientRequestError("no answer")
             message = slot["message"]
             if "error" in message:
-                raise ClientRequestError(str((message.get("error") or {}).get("message")))
+                raise ClientRequestError("The client could not show the consent question.")
             return message.get("result") or {}
         finally:
             with self._pending_lock:
@@ -90,11 +90,13 @@ class Server:
                 if not line:
                     continue
                 try:
-                    message = json.loads(line)
-                except ValueError:
+                    message = json.loads(line, parse_constant=_invalid_constant)
+                except (ValueError, RecursionError):
                     self.send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
                     continue
                 if isinstance(message, list):
+                    if not message:
+                        self.respond(None, error={"code": -32600, "message": "Invalid request"})
                     for item in message:
                         self.handle(item)
                 else:
@@ -108,25 +110,50 @@ class Server:
 
     def handle(self, message):
         if not isinstance(message, dict):
+            self.respond(None, error={"code": -32600, "message": "Invalid request"})
+            return
+        request_id = message.get("id")
+        valid_id = request_id is None or (isinstance(request_id, (str, int)) and not isinstance(request_id, bool))
+        if message.get("jsonrpc") != "2.0" or not valid_id:
+            self.respond(None, error={"code": -32600, "message": "Invalid request"})
             return
         if "method" not in message:
             # A response to one of our requests.
+            if "id" not in message or (("result" in message) == ("error" in message)):
+                return
             with self._pending_lock:
                 slot = self._pending.get(message.get("id"))
             if slot is not None:
                 slot["message"] = message
                 slot["event"].set()
             return
-        method, params, request_id = message.get("method"), message.get("params") or {}, message.get("id")
+        method = message.get("method")
+        if not isinstance(method, str):
+            self.respond(request_id, error={"code": -32600, "message": "Invalid request"})
+            return
+        if request_id is None and not method.startswith("notifications/"):
+            return
+        params = message.get("params", {})
+        if not isinstance(params, dict):
+            if request_id is not None:
+                if method == "tools/call":
+                    self.respond(request_id, {"content": [{"type": "text", "text": "Invalid arguments"}], "isError": True})
+                else:
+                    self.respond(request_id, error={"code": -32602, "message": "Invalid params"})
+            return
         if method == "initialize":
-            self.client_capabilities = params.get("capabilities") or {}
+            capabilities = params.get("capabilities", {})
+            if not isinstance(capabilities, dict):
+                self.respond(request_id, error={"code": -32602, "message": "Invalid params"})
+                return
+            self.client_capabilities = capabilities
             self.dispatcher.grants.can_ask = "elicitation" in self.client_capabilities
             requested = params.get("protocolVersion")
             version = requested if requested in SUPPORTED_PROTOCOLS else DEFAULT_PROTOCOL
             self.respond(request_id, {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": SERVER_NAME, "title": "Open Computer Use Agent", "version": __version__},
+                "serverInfo": {"name": SERVER_NAME, "title": DISPLAY_NAME, "version": __version__},
                 "instructions": tools.INSTRUCTIONS,
             })
         elif method == "ping":
@@ -135,8 +162,16 @@ class Server:
         elif method == "tools/list":
             self.respond(request_id, {"tools": self._tools})
         elif method == "tools/call":
+            if request_id is None:
+                return
+            if not isinstance(params.get("name"), str):
+                self.respond(request_id, error={"code": -32602, "message": "Invalid params"})
+                return
             cancel = threading.Event()
             with self._calls_lock:
+                if request_id in self._calls:
+                    self.respond(None, error={"code": -32600, "message": "Request id already active"})
+                    return
                 self._calls[request_id] = cancel
             # Admitted here, in the reader, so calls are admitted in the order they arrived.
             admit = getattr(self.dispatcher, "admit", None)
@@ -144,14 +179,17 @@ class Server:
             ticket = admit(name, _session_of(params)) if admit else None
             threading.Thread(target=self._run_call, args=(request_id, params, cancel, ticket), daemon=True).start()
         elif method == "notifications/cancelled":
+            cancelled_id = params.get("requestId")
+            if not isinstance(cancelled_id, (str, int)) or isinstance(cancelled_id, bool):
+                return
             with self._calls_lock:
-                cancel = self._calls.get(params.get("requestId"))
-            if cancel is not None:
-                cancel.set()
+                cancel = self._calls.get(cancelled_id)
+                if cancel is not None:
+                    cancel.set()
         elif method.startswith("notifications/"):
             return
         elif request_id is not None:
-            self.respond(request_id, error={"code": -32601, "message": f"Method not found: {method}"})
+            self.respond(request_id, error={"code": -32601, "message": "Method not found"})
 
     def _run_call(self, request_id, params, cancel, ticket=None):
         try:
@@ -161,9 +199,9 @@ class Server:
                                               ticket=ticket)
             else:
                 result = self.dispatcher.call(params.get("name"), params.get("arguments"), session, cancel)
-        except Exception as error:  # a bug must still answer the call
-            self.log(f"tool call failed: {error!r}")
-            result = {"content": [{"type": "text", "text": f"Open Computer Use Agent failed: {error}"}],
+        except Exception:  # a bug must still answer the call without exposing its details
+            self.log("tool call failed")
+            result = {"content": [{"type": "text", "text": f"{DISPLAY_NAME} failed."}],
                       "isError": True}
         finally:
             with self._calls_lock:
@@ -176,6 +214,10 @@ class Server:
                 on_cancel(_session_of(params))
             return
         self.respond(request_id, result)
+
+
+def _invalid_constant(_value):
+    raise ValueError("invalid JSON constant")
 
 
 def _session_of(params):

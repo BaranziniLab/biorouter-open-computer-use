@@ -1,7 +1,11 @@
 import json
 import os
+import signal
+import subprocess
 import threading
 import time
+from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -9,7 +13,7 @@ from conftest import SESSION_ENV, needs_posix, write_payload
 from opencomputeruseagent import __version__
 from opencomputeruseagent import helper as helper_module
 from opencomputeruseagent.helper import Cancelled, Helper, HelperError
-from opencomputeruseagent.payload import Payload
+from opencomputeruseagent.payload import Payload, PayloadError
 
 pytestmark = needs_posix
 
@@ -48,6 +52,32 @@ def test_version_mismatch_refuses_to_start(tmp_path):
 def test_schema_mismatch_refuses_to_start(tmp_path):
     with pytest.raises(HelperError, match="pinned contract"):
         start(tmp_path, "wrong_schema").start()
+
+
+def test_failed_payload_verification_cleans_up_the_private_directory(tmp_path):
+    h = Helper(Payload("linux-x64", tmp_path))
+    assert Path(h.private_dir).is_dir()
+    with pytest.raises(PayloadError):
+        h.start()
+    assert not Path(h.private_dir).exists()
+
+
+def test_diagnostics_timeout_ends_the_process_group_and_cleans_up(tmp_path, monkeypatch):
+    write_payload(tmp_path)
+    payload = Payload("linux-x64", tmp_path)
+    child = MagicMock(pid=123)
+    child.__enter__.return_value = child
+    child.communicate.side_effect = subprocess.TimeoutExpired("doctor", 1)
+    popen = Mock(return_value=child)
+    kill_group = Mock()
+    monkeypatch.setattr(helper_module.subprocess, "Popen", popen)
+    monkeypatch.setattr(helper_module.os, "killpg", kill_group)
+    with pytest.raises(subprocess.TimeoutExpired):
+        helper_module.run_cli(payload, SESSION_ENV, ["doctor", "--json"], timeout=1)
+    assert popen.call_args.kwargs["start_new_session"] is True
+    assert popen.call_args.kwargs["stderr"] == subprocess.DEVNULL
+    assert not Path(popen.call_args.kwargs["cwd"]).exists()
+    kill_group.assert_called_once_with(123, signal.SIGKILL)
 
 
 def test_a_timeout_ends_the_helper_and_says_the_outcome_is_uncertain(tmp_path):

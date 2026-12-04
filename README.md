@@ -1,7 +1,8 @@
 # Open Computer Use for Biorouter
 
-A fallback for desktop control on computers and apps that Biorouter Copilot does not support,
-built on Open Computer Use. macOS 14 or later, Windows x64, and Linux on X11.
+A Biorouter extension for desktop control using Open Computer Use. It provides a fallback for
+computers and apps that Biorouter Copilot does not support. It runs on macOS 14 or later,
+Windows x64, and Linux on X11.
 
 Current version: **0.1.3**
 
@@ -19,7 +20,7 @@ Try Biorouter Copilot first. Use this fallback in the cases below.
 | An app whose controls Biorouter Copilot cannot read or operate (older toolkits, some proprietary apps) | May fail or return no usable elements | A different accessibility engine. It sometimes works where the built in one does not. |
 | macOS 13 | Supported | Not supported (needs macOS 14 or later). Use Biorouter Copilot. |
 | macOS 14 and later, Windows x64, Ubuntu 24.04 | Supported | Supported, for apps Biorouter Copilot cannot drive |
-| Wayland pointer input and capture | Not offered | Not offered either. Use an X11 session. |
+| Wayland pointer input | Not offered | Use an X11 session. |
 | No signed in desktop session | Unavailable | Unavailable |
 | `biorouter serve` in a browser | | Does not work: its question to you can only be answered in the desktop app or the terminal |
 
@@ -27,8 +28,8 @@ Try Biorouter Copilot first. Use this fallback in the cases below.
 
 - **The wrapper**, a small MCP server written in standard library Python (3.9 or later, no
   dependencies). It is what Biorouter talks to. It pins the helper's tools and their arguments,
-  scrubs the helper's environment, asks you once per chat, refuses what Biorouter Copilot
-  refuses, and owns the helper's lifetime.
+  scrubs the helper's environment, asks you once per chat, applies the restrictions listed
+  below, and owns the helper's lifetime.
 - **The helper**, Open Computer Use 1.1.5 (MIT) with the patches in
   `vendor/open-computer-use/patches/`, built for five targets: `darwin-arm64`, `darwin-x64`,
   `win32-x64`, `linux-x64` and `linux-arm64`. On macOS it is a separate app, "Open Computer Use
@@ -88,8 +89,9 @@ The first time it looks at your apps in a chat, a question appears in that chat.
 ## Tools
 
 1. `list_apps`: lists running and recently used apps. Biorouter's own windows are left out.
-2. `get_app_state`: an app's key window as an accessibility tree and a screenshot.
-3. `screen_capture`: one app window by title. Whole display capture is refused.
+2. `get_app_state`: an app's key window as an accessibility tree. Includes a screenshot on macOS
+   and Windows when the helper can capture the window.
+3. `screen_capture`: list windows with `list_only` or capture a single window by title on macOS.
 4. `click`: an element by index, or a point of the app's latest screenshot.
 5. `perform_secondary_action`: a secondary accessibility action an element offers.
 6. `scroll`: scrolls an element by pages.
@@ -126,9 +128,8 @@ and **Allow looking and acting**. If you allow only looking, the first action as
   interface, asks nothing, and tells the model why; the turn goes on.
 - Scheduled and unattended runs cannot answer it, so the extension refuses there.
 - **Stop does not interrupt a running call.** Biorouter 1.94.6 does not tell an extension when you
-  press Stop during an ordinary call. The action already running finishes (actions take about a
-  second; nothing waits longer than 60 seconds), Biorouter drops its late result, and the next
-  call in that chat still has its answer. Because the extension runs one action at a time per
+  press Stop during an ordinary call. The action already running can finish, Biorouter drops
+  its late result, and the next call in that chat still has its answer. Because the extension runs one action at a time per
   chat and refuses an action sent while another is running, a batch of actions cannot keep going
   after Stop: at most the one running action completes. Stop while the question is open does
   cancel it. When Biorouter does send a cancel (on its own timeout, and in any version that passes
@@ -164,17 +165,31 @@ chat, the other refuses.
 
 ## Privacy
 
-Screenshots and window text go to the chat's model, which may run outside your institution. The
-extension cannot tell whether a chat's model is private, so the question always says so. It is a
-Public extension in Biorouter's privacy tiers. Biorouter scans every tool result for secrets
-before the model sees it.
+The wrapper and helper run locally. They send tool results, including screenshots and window text,
+to the Biorouter host, which can pass them to the chat's model. That model may run outside your
+institution. The extension cannot tell whether the model is private, so the consent question always
+says so. It is a Public extension in Biorouter's privacy tiers. Recognized token patterns in textual
+output are filtered, but screenshots may still contain secrets. Biorouter also scans tool results
+for secrets before the model sees them.
+
+The wrapper can withhold screenshots that could show other apps. Linux app state returns the
+accessibility tree without pixels because the helper crops the desktop. On Windows, use
+`get_app_state` for a window screenshot.
+
+Consent and tool restrictions apply to calls made through the wrapper. The helper runs with the
+signed-in user's permissions. Payload hashes detect changes against the installed manifest.
+Install from a trusted release and verify its release checksums.
+
+The runtime wrapper has no HTTP client. The separate maintainer script
+`scripts/check_upstream.py` connects to `https://api.github.com` and can use the local GitHub CLI's
+token for that API.
 
 ## Troubleshooting
 
 - **Linux: "needs a signed in desktop session".** Run Biorouter from your desktop session, where
   `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and `DISPLAY` are set.
 - **Linux: missing packages.** Run `setup_status` and install what it lists (see Requirements).
-- **Wayland.** Clicks by position, drags and window capture need X11. Choose an X11 session at
+- **Wayland.** Clicks by position and drags need X11. Choose an X11 session at
   sign in.
 - **macOS: permission seems granted but the helper still asks.** An ad hoc signed development
   build gets its own entry in System Settings. Remove the old "Open Computer Use Agent" entries
@@ -209,12 +224,12 @@ made `uv` download a Python on Ubuntu 22.04 and Rocky 9), and it is not an insta
 (`[tool.uv] package = false`, no build backend), so `entry_point` is the launcher script
 `opencomputeruseagent.py` rather than a console script.
 
-Releases are cut on the release Mac with `scripts/release.sh <version>`, which signs and
+Releases are cut on the release Mac with `scripts/release.sh <phase> <version>`, which signs and
 notarizes the macOS helpers with the Developer ID from that Mac's Keychain. No signing secret is
 stored in this repository or its Actions secrets.
 
 ```
-LICENSE  NOTICE  README.md  manifest.json  pyproject.toml  uv.lock  opencomputeruseagent.py
+LICENSE  NOTICE  PROVENANCE.md  README.md  manifest.json  pyproject.toml  uv.lock  opencomputeruseagent.py
 src/opencomputeruseagent/      the wrapper (server, dispatch, helper, consent, guard, ...)
 vendor/open-computer-use/      pristine upstream source, pin.json, patches/, source-manifest.json
 scripts/                       vendoring, brand and version checks, builds, release
@@ -255,4 +270,4 @@ runtime and standard library (BSD-3-Clause). See `NOTICE` and `vendor/open-compu
 
 ## Authors
 
-Baranzini Lab, University of California, San Francisco.
+Made by the Baranzini Lab (Wanjun Gu, UCSF).

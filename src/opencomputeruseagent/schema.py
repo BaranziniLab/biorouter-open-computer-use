@@ -20,7 +20,9 @@ def _type_ok(value, kind):
             return True
         return isinstance(value, float) and math.isfinite(value) and value.is_integer()
     if kind == "number":
-        return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
+        if isinstance(value, int) and not isinstance(value, bool):
+            return abs(value) <= 1.7976931348623157e308
+        return isinstance(value, float) and math.isfinite(value)
     if kind == "array":
         return isinstance(value, list)
     if kind == "null":
@@ -57,10 +59,8 @@ def errors(value, schema, path="arguments"):
         for name in schema.get("required", []):
             if name not in value:
                 found.append(f"missing required argument: {name}")
-        if schema.get("additionalProperties") is False:
-            for name in sorted(value):
-                if name not in properties:
-                    found.append(f"unknown argument: {name}")
+        if schema.get("additionalProperties") is False and value.keys() - properties.keys():
+            found.append("unknown argument")
         for name, sub in properties.items():
             if name in value:
                 found.extend(errors(value[name], sub, name))

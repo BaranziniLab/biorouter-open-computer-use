@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 BUDGET = 40 * 1024 * 1024
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
-TOP_FILES = ("manifest.json", "README.md", "LICENSE", "NOTICE", "pyproject.toml", "uv.lock", "opencomputeruseagent.py")
+TOP_FILES = ("manifest.json", "README.md", "LICENSE", "NOTICE", "PROVENANCE.md", "pyproject.toml", "uv.lock",
+             "opencomputeruseagent.py")
 NAME_RULE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 _spec = importlib.util.spec_from_file_location("build_helper", Path(__file__).with_name("build_helper.py"))

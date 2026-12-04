@@ -25,7 +25,7 @@ DAEMON_NAMES = ("biorouterd", "biorouterd.exe")
 CLASSIC_VARIABLE = "BIOROUTER_CLI_CLASSIC"
 
 TUI_REFUSAL = (
-    "Open Computer Use Agent did nothing: it first asks the person in the chat, and Biorouter's "
+    "Open Computer Use for Biorouter did nothing: it first asks the person in the chat, and Biorouter's "
     "default terminal interface cannot show that question (it would cancel this whole turn). Tell "
     "the person to use the Biorouter desktop app, or to start the terminal with "
     "BIOROUTER_CLI_CLASSIC=1 (for example `BIOROUTER_CLI_CLASSIC=1 biorouter session`)."

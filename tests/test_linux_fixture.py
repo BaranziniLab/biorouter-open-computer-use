@@ -183,6 +183,8 @@ def inside(bundle, report_path):
             looked = client.call("get_app_state", {"app": APP})
             text = client.text(looked)
             check("get_app_state", not looked.get("isError") and "FixtureInput" in text, text[:300])
+            check("Linux app state withholds desktop pixels",
+                  all(b.get("type") != "image" for b in looked.get("content", [])))
             check("result is framed", text.startswith(f'[Content read from the app "{APP}"'))
             check("still one card", len(client.cards) == 1)
 
@@ -290,7 +292,7 @@ def inside(bundle, report_path):
 
             captured = client.call("screen_capture", {"window_title": "Drop"})
             images = [b for b in captured.get("content", []) if b.get("type") == "image"]
-            check("window capture", not captured.get("isError") and images and len(images[0]["data"]) > 200,
+            check("composited window capture is refused", captured.get("isError") and not images,
                   client.text(captured)[:200])
             display = client.call("screen_capture", {"display": 0})
             check("display capture is refused", display.get("isError") and "Whole display" in client.text(display))

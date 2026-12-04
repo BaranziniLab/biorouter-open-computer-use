@@ -1,20 +1,22 @@
 """Which helper payload this computer runs, whether it is intact, and the helper's environment."""
 import hashlib
 import json
+import ntpath
 import os
 import platform as _platform
+import re
 import shutil
 import stat
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import APP_NAME, PATCH_REVISION, UPSTREAM_COMMIT, UPSTREAM_VERSION, __version__
 
 TARGETS = ("darwin-arm64", "darwin-x64", "win32-x64", "linux-x64", "linux-arm64")
 INSTALL_ROOT = Path(__file__).resolve().parents[2]
 
-UNSUPPORTED = ("Open Computer Use Agent does not support this computer ({detail}). It runs on macOS "
+UNSUPPORTED = ("Open Computer Use for Biorouter does not support this computer ({detail}). It runs on macOS "
                "14 or later, Windows 10 or 11 on x64, and Linux on X11 (x64 or arm64).")
 
 
@@ -65,7 +67,45 @@ def executable_for(target_name):
 
 
 def _digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def plain_path(root, parts, *, directory=False):
+    """An installed file or directory reached without following payload links."""
+    path = root
+    for position, part in enumerate(parts):
+        path = path / part
+        try:
+            info = path.lstat()
+        except OSError:
+            return None
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+        is_dir = directory or position < len(parts) - 1
+        if not (stat.S_ISDIR(info.st_mode) if is_dir else stat.S_ISREG(info.st_mode)):
+            return None
+        if not is_dir and info.st_nlink > 1:
+            return None
+    return path
+
+
+def _relative_parts(relative):
+    if not isinstance(relative, str) or any(c in relative for c in ("\\", ":", "\0")):
+        return None
+    parts = relative.split("/")
+    if any(p in ("", ".", "..") or p.endswith((" ", ".")) or _windows_reserved(p) for p in parts):
+        return None
+    return parts
+
+
+def _windows_reserved(part):
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
 
 
 EXECUTABLE_MODE = 0o755
@@ -87,12 +127,12 @@ def ensure_executable(path):
         return
     try:
         os.chmod(path, EXECUTABLE_MODE)
-    except OSError as error:
+    except OSError:
         if os.access(path, os.X_OK):
             return  # runnable as it is; a protected bundle refuses the change, which is fine
         hint = (" macOS protects the helper app from changes once it has run." if sys.platform == "darwin" else "")
-        raise PayloadError(f"The helper program {path.name} is not executable and could not be made executable "
-                           f"({error.strerror or error}).{hint} Remove Open Computer Use Agent and install it "
+        raise PayloadError("The helper program is not executable and could not be made executable."
+                           f"{hint} Remove Open Computer Use for Biorouter and install it "
                            "again.") from None
 
 
@@ -103,7 +143,9 @@ class Payload:
         if target_name not in TARGETS:
             raise PayloadError(UNSUPPORTED.format(detail=describe_platform()))
         self.target = target_name
-        self.root = Path(root)
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            raise PayloadError("Invalid extension version.")
+        self.root = Path(root).resolve()
         self.version = version
         self.directory = self.root / "payload" / target_name / version
         self.manifest_path = self.directory / "manifest.json"
@@ -126,37 +168,41 @@ class Payload:
         is missing (`ensure_executable`): this runs before every helper start, and on macOS the
         bundle refuses changes once the helper has run.
         """
-        if not self.manifest_path.is_file():
+        self.manifest = None
+        prefix = ("payload", self.target, self.version)
+        if plain_path(self.root, (*prefix, "manifest.json")) is None:
             raise PayloadError(f"The helper for {self.target} is missing from this install. Reinstall "
-                               "Open Computer Use Agent.")
-        raw = self.manifest_path.read_bytes()
+                               "Open Computer Use for Biorouter.")
         try:
+            raw = self.manifest_path.read_bytes()
             manifest = json.loads(raw.decode("utf-8"))
-        except ValueError as error:
-            raise PayloadError(f"The helper manifest is unreadable: {error}") from None
+        except (OSError, ValueError, RecursionError):
+            raise PayloadError("The helper manifest is unreadable.") from None
+        if not isinstance(manifest, dict):
+            raise PayloadError("The helper manifest must be an object.")
         expected = {"schema_version": 1, "upstream_version": UPSTREAM_VERSION, "upstream_commit": UPSTREAM_COMMIT,
                     "patch_revision": PATCH_REVISION, "target": self.target,
                     "executable": executable_for(self.target), "args": ["mcp"]}
         for key, value in expected.items():
-            if manifest.get(key) != value:
-                raise PayloadError(f"The helper payload's {key} is {manifest.get(key)!r}, expected {value!r}. "
-                                   "Reinstall Open Computer Use Agent.")
+            if type(manifest.get(key)) is not type(value) or manifest[key] != value:
+                raise PayloadError(f"The helper payload has an unexpected {key}. "
+                                   "Reinstall Open Computer Use for Biorouter.")
         files = manifest.get("files")
         if not isinstance(files, list) or not files:
             raise PayloadError("The helper manifest lists no files.")
         listed = set()
         for entry in files:
             relative = entry.get("path", "") if isinstance(entry, dict) else ""
-            parts = Path(relative).parts
-            if not relative or Path(relative).is_absolute() or ".." in parts:
-                raise PayloadError(f"The helper manifest names an unsafe path: {relative!r}")
-            path = self.directory / relative
-            if path.is_symlink() or not path.is_file():
-                raise PayloadError(f"The helper file {relative} is missing. Reinstall Open Computer Use Agent.")
+            parts = _relative_parts(relative)
+            if parts is None or relative.casefold() in listed:
+                raise PayloadError("The helper manifest names an unsafe or duplicate path.")
+            path = plain_path(self.root, (*prefix, *parts))
+            if path is None:
+                raise PayloadError("A helper file is missing or unsafe. Reinstall Open Computer Use for Biorouter.")
             if _digest(path) != entry.get("sha256"):
-                raise PayloadError(f"The helper file {relative} was changed. Reinstall Open Computer Use Agent.")
-            listed.add(relative)
-        if executable_for(self.target) not in listed:
+                raise PayloadError("A helper file was changed. Reinstall Open Computer Use for Biorouter.")
+            listed.add(relative.casefold())
+        if not any(entry["path"] == executable_for(self.target) for entry in files):
             raise PayloadError("The helper manifest does not list its executable.")
         if os.name != "nt":
             ensure_executable(self.executable)
@@ -174,14 +220,16 @@ class Payload:
     def stale_version_dirs(self):
         """Folders of other versions an earlier install left behind (installs never delete)."""
         stale = []
-        base = self.root / "payload"
-        if not base.is_dir():
+        base = plain_path(self.root, ("payload",), directory=True)
+        if base is None:
             return stale
         for target_dir in sorted(base.iterdir()):
-            if not target_dir.is_dir() or target_dir.name not in TARGETS:
+            if target_dir.name not in TARGETS or plain_path(base, (target_dir.name,), directory=True) is None:
                 continue
             for version_dir in sorted(target_dir.iterdir()):
-                if version_dir.is_dir() and version_dir.name != self.version:
+                if (version_dir.name != self.version
+                        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version_dir.name)
+                        and plain_path(target_dir, (version_dir.name,), directory=True) is not None):
                     stale.append(version_dir)
         return stale
 

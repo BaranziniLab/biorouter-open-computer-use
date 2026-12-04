@@ -2,7 +2,7 @@
 """Report what has changed upstream since the vendored Open Computer Use commit.
 
 Read-only. It never writes to the tree, never changes the pin, and never applies
-anything — deciding to take an upstream change is a review, not a command.
+anything; deciding to take an upstream change is a review, not a command.
 
     python3 scripts/check_upstream.py            # summary
     python3 scripts/check_upstream.py --json     # machine-readable
@@ -28,6 +28,7 @@ import re
 import subprocess
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,22 +37,41 @@ API = "https://api.github.com"
 
 
 def owner_repo(url):
-    match = re.search(r"github\.com[/:]([^/]+)/([^/.]+)", url)
+    match = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_-]+)(?:\.git)?", url)
     if not match:
-        raise ValueError(f"cannot read an owner/repo out of {url!r}")
+        raise ValueError("Invalid GitHub repository URL in the upstream pin.")
     return match.group(1), match.group(2)
 
 
+def is_api_url(url):
+    parsed = urlsplit(url)
+    return (parsed.scheme == "https" and parsed.netloc == "api.github.com"
+            and parsed.username is None and parsed.password is None)
+
+
+class ApiRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        if not is_api_url(newurl):
+            raise urllib.error.URLError("redirect outside GitHub API origin")
+        return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+
 def fetch(url):
+    if not is_api_url(url):
+        raise ValueError("upstream URL must use the GitHub API origin")
     request = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json",
-        "User-Agent": "open-computer-use-agent-upstream-check",
+        "User-Agent": "biorouter-open-computer-use-upstream-check",
     })
-    # A token lifts the 60/hour anonymous rate limit; it is optional and never required.
-    token = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
-    if token.returncode == 0 and token.stdout.strip():
-        request.add_header("Authorization", f"Bearer {token.stdout.strip()}")
-    with urllib.request.urlopen(request, timeout=30) as response:
+    # A token lifts the anonymous rate limit; it is optional and never required.
+    try:
+        token = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        token = None
+    if token is not None and token.returncode == 0 and token.stdout.strip():
+        request.add_unredirected_header("Authorization", f"Bearer {token.stdout.strip()}")
+    opener = urllib.request.build_opener(ApiRedirectHandler())
+    with opener.open(request, timeout=30) as response:
         return json.load(response)
 
 
@@ -83,12 +103,12 @@ def main():
         compare = fetch(f"{API}/repos/{owner}/{repo}/compare/{pinned}...{branch}")
     except urllib.error.HTTPError as error:
         raise SystemExit(
-            f"upstream check failed: {error.code} {error.reason}. "
-            "This is only a convenience — the vendored source in this repository "
+            f"upstream check failed with HTTP status {error.code}. "
+            "This is only a convenience; the vendored source in this repository "
             "is what builds, and it does not need the network."
         ) from None
-    except urllib.error.URLError as error:
-        raise SystemExit(f"upstream check could not reach GitHub: {error.reason}") from None
+    except urllib.error.URLError:
+        raise SystemExit("upstream check could not reach GitHub API") from None
 
     commits = compare.get("commits", [])
     changed = {f["filename"] for f in compare.get("files", [])}
@@ -120,7 +140,7 @@ def main():
     print(f"vendored : {pinned[:12]}  (v{pin['upstream_version']}, patches {pin['patch_revision']})")
     print(f"upstream : {report['upstream_head'][:12]}  on {branch}")
     if not commits:
-        print("\nUp to date — nothing upstream since the vendored commit.")
+        print("\nUp to date; nothing upstream since the vendored commit.")
         return
     print(f"\n{len(commits)} commit(s) upstream, touching {len(changed)} file(s):\n")
     for entry in report["commits"]:

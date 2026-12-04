@@ -26,13 +26,13 @@ def test_twelve_tools_with_the_designed_annotations():
 
 def test_descriptions_say_fallback_and_never_name_copilot():
     for tool in tools.advertised():
-        assert tool["description"].startswith("Fallback desktop control (Open Computer Use Agent). ")
+        assert tool["description"].startswith("Fallback desktop control (Open Computer Use for Biorouter). ")
         assert "copilot" not in json.dumps(tool).lower()
 
 
 def test_instructions_route_but_do_not_claim_to_be_copilot():
     text = tools.INSTRUCTIONS
-    assert text.startswith("Open Computer Use Agent is a fallback for desktop control. It is not Biorouter Copilot.")
+    assert text.startswith("Open Computer Use for Biorouter is a fallback for desktop control.")
     for state in ("unsupported_environment", "computer_use_unsupported_environment"):
         assert state in text
     assert "Never use both in one task" in text
@@ -65,7 +65,8 @@ def test_contract_matches_biorouters_old_fixture_byte_for_byte_in_content():
     ("click", {}, ["missing required argument: app"]),
     ("click", {"app": "x", "click_count": 0}, ["click_count must be at least 1"]),
     ("click", {"app": "x", "click_count": True}, ["click_count must be an integer"]),
-    ("click", {"app": "x", "nope": 1}, ["unknown argument: nope"]),
+    ("click", {"app": "x", "nope": 1}, ["unknown argument"]),
+    ("click", {"app": "x", "x": 10**500}, ["x must be a number"]),
     ("click", {"app": "x", "mouse_button": "fourth"}, ["mouse_button must be one of: left, right, middle"]),
     ("scroll", {"app": "x", "element_index": "1", "direction": "down", "pages": 0}, ["pages must be greater than 0"]),
     ("get_app_state", {"app": "x", "text_limit": "max"}, []),
