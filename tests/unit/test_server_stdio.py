@@ -19,9 +19,20 @@ TARGET = payload.target()
 ALLOW = {"action": "accept", "content": {"access": consent.LOOK_AND_ACT}}
 
 
+def make_stdio_install(path):
+    root = make_install(path)
+    host_source = root / "src/opencomputeruseagent/host.py"
+    with host_source.open("a", encoding="utf-8") as source:
+        source.write(
+            "\nmacos_executable = lambda pid: "
+            "'/Applications/Editor.app/Contents/MacOS/Editor' if pid == 4242 else None\n"
+        )
+    return root
+
+
 @pytest.fixture
 def install(tmp_path):
-    root = make_install(tmp_path / "install")
+    root = make_stdio_install(tmp_path / "install")
     # These protocol tests exercise only the wrapper and fake helper.
     guard_source = root / "src/opencomputeruseagent/guard.py"
     with guard_source.open("a", encoding="utf-8") as source:
@@ -136,7 +147,7 @@ def test_a_batch_of_actions_runs_one_and_refuses_the_rest(install, env):
 
 
 def test_a_cancelled_action_ends_the_chats_access(tmp_path, env):
-    root = make_install(tmp_path / "slow-install")
+    root = make_stdio_install(tmp_path / "slow-install")
     write_payload(root, target=TARGET, fake_env={"FAKE_MODE": "honor_cancel", "FAKE_DELAY": "5",
                                                  "FAKE_SLOW_TOOLS": "click"})
     client = Client(root, env, answer=lambda params: ALLOW)
@@ -155,7 +166,7 @@ def test_a_cancelled_action_ends_the_chats_access(tmp_path, env):
 
 
 def test_a_cancelled_look_ends_access_too(tmp_path, env):
-    root = make_install(tmp_path / "slow-look-install")
+    root = make_stdio_install(tmp_path / "slow-look-install")
     write_payload(root, target=TARGET, fake_env={"FAKE_MODE": "honor_cancel", "FAKE_DELAY": "5",
                                                  "FAKE_SLOW_TOOLS": "list_apps"})
     client = Client(root, env, answer=lambda params: ALLOW)

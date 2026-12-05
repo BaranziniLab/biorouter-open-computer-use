@@ -120,8 +120,12 @@ def test_readiness_is_suspended_until_assigned_to_its_job(monkeypatch, failure):
         events.append("child spawned")
         return 0
 
+    def terminate(*_):
+        events.append("terminate")
+        return 1
+
     api.AssignProcessToJobObject.implementation = assign
-    api.TerminateJobObject.implementation = lambda *_: events.append("terminate")
+    api.TerminateJobObject.implementation = terminate
     resume_function = Function(resume)
     libraries = {"kernel32": api, "ntdll": SimpleNamespace(NtResumeProcess=resume_function)}
     monkeypatch.setattr(ctypes, "WinDLL", lambda name, **_: libraries[name], raising=False)
