@@ -51,6 +51,8 @@ def rig(tmp_path, pass_fake_variables, monkeypatch):
         "missing_session_variables": [], "missing_packages": [],
     })
     monkeypatch.setattr(dispatch, "run_cli", lambda *args, **kwargs: (0, '{"state":"ready"}', ""))
+    monkeypatch.setattr(host, "macos_executable",
+                        lambda pid: "/Applications/Editor.app/Contents/MacOS/Editor" if pid in (42, 4242) else None)
     made = []
 
     def make(**kwargs):
@@ -72,21 +74,44 @@ def test_one_card_then_look_and_act(rig):
     assert not state.get("isError"), text(state)
     assert text(state).startswith('[Content read from the app "Editor"')
     assert not any(b["type"] == "image" for b in state["content"])
-    clicked = r.call("click", {"app": "Editor", "element_index": "0"})
+    clicked = r.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"})
     assert not clicked.get("isError"), text(clicked)
     assert len(r.cards) == 1 and r.lock.held
 
 
+@pytest.mark.parametrize("name,arguments,receiving_window", [
+    ("click", {"x": 5000, "y": 10}, "off-window prompt"),
+    ("click", {"element_index": "0"}, "overlapping prompt"),
+    ("click", {"element_index": "0", "click_method": "auto"}, "overlapping prompt"),
+    ("click", {"element_index": "0", "click_method": "global"}, "overlapping prompt"),
+    ("click", {"element_index": "0", "click_method": "accessibility", "x": 1, "y": 1}, "overlapping prompt"),
+    ("drag", {"from_x": 1, "from_y": 1, "to_x": 3, "to_y": 3}, "overlapping prompt"),
+])
+def test_linux_pointer_paths_never_reach_the_receiving_window(rig, monkeypatch, name, arguments, receiving_window):
+    r = rig()
+    assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
+    received = []
+
+    def desktop_input(*args, **kwargs):
+        received.append(receiving_window)
+        return framing.text_result("ok")
+
+    monkeypatch.setattr(r.d.helper, "call_tool", desktop_input)
+    result = r.call(name, dict(arguments, app="Editor"))
+    assert result["isError"] and text(result) == dispatch.LINUX_POINTER_REFUSAL
+    assert received == []
+
+
 def test_acting_needs_a_fresh_look_in_this_chat(rig):
     r = rig()
-    refused = r.call("click", {"app": "Editor", "element_index": "0"})
+    refused = r.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"})
     assert refused["isError"] and "Run get_app_state" in text(refused)
 
 
 def test_a_failed_action_needs_a_new_look(rig):
     r = rig(FAKE_FAIL="click")
     r.call("get_app_state", {"app": "Editor"})
-    failed = r.call("click", {"app": "Editor", "element_index": "0"})
+    failed = r.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"})
     assert failed["isError"]
     again = r.call("type_text", {"app": "Editor", "text": "hello"})
     assert again["isError"] and "Run get_app_state" in text(again)
@@ -99,14 +124,14 @@ def test_unidentified_state_withholds_content_and_invalidates_an_old_observation
     monkeypatch.setattr(r.d.helper, "call_tool", lambda *args, **kwargs: framing.text_result("unidentified content"))
     result = r.call("get_app_state", app)
     assert result["isError"] and "unidentified content" not in text(result)
-    assert "Run get_app_state" in text(r.call("click", dict(app, element_index="0")))
+    assert "Run get_app_state" in text(r.call("click", dict(app, element_index="0", click_method="accessibility")))
 
 
 def test_action_acknowledgement_still_requires_a_fresh_observation(rig, monkeypatch):
     r = rig()
     assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
     monkeypatch.setattr(r.d.helper, "call_tool", lambda *args, **kwargs: framing.text_result("ok"))
-    args = {"app": "Editor", "element_index": "0"}
+    args = {"app": "Editor", "element_index": "0", "click_method": "accessibility"}
     result = r.call("click", args)
     assert not result.get("isError") and "The action completed" in text(result)
     assert r.call("click", args)["isError"]
@@ -138,6 +163,15 @@ def test_list_apps_leaves_out_biorouter_and_prompts(rig):
     assert "Keychain Access" not in listed and "Unrecognized output" not in listed
 
 
+def test_list_apps_never_parses_lines_inside_a_private_key_block(rig):
+    label = "PRIVATE KEY"
+    r = rig(FAKE_LIST="-----BEGIN " + label + "-----|"
+            "fixture-private-body -- fixture-private-body [running, pid=8, window=Doc]|"
+            "-----END " + label + "-----")
+    listed = text(r.call("list_apps"))
+    assert "fixture-private-body" not in listed
+
+
 def test_display_capture_is_refused_and_window_capture_checked(rig):
     r = rig(own_pids=(7,))
     assert "Whole display capture" in text(r.call("screen_capture", {}))
@@ -152,6 +186,29 @@ def test_capture_of_an_own_window_is_refused(rig):
     r.d.target = "darwin-arm64"
     refused = r.call("screen_capture", {"window_title": "Biorouter"})
     assert refused["isError"] and "Biorouter itself" in text(refused)
+
+
+def test_capture_and_listing_refuse_localized_security_app(rig, monkeypatch):
+    r = rig(FAKE_CAPTURE_TARGET='{"id": 1, "title": "Prompt", "app": "Authentification", "pid": 42}')
+    r.d.target = "darwin-arm64"
+    monkeypatch.setattr(host, "macos_executable",
+                        lambda pid: "/System/Library/CoreServices/SecurityAgent.app/Contents/MacOS/SecurityAgent")
+    refused = r.call("screen_capture", {"window_title": "Prompt"})
+    assert refused["isError"] and text(refused) == guard.SECURITY_PROMPT_REFUSAL
+    assert all(block["type"] != "image" for block in refused["content"])
+    listed = r.call("screen_capture", {"list_only": True})
+    assert "Authentification" not in text(listed)
+
+
+@pytest.mark.parametrize("captured_owner", [None, "/Applications/Other.app/Contents/MacOS/Other"])
+def test_capture_withholds_pixels_when_captured_owner_changes_or_cannot_be_identified(rig, monkeypatch, captured_owner):
+    r = rig()
+    r.d.target = "darwin-arm64"
+    owners = iter(["/Applications/Editor.app/Contents/MacOS/Editor", captured_owner])
+    monkeypatch.setattr(host, "macos_executable", lambda pid: next(owners))
+    result = r.call("screen_capture", {"window_title": "Doc"})
+    assert result["isError"] and text(result) == dispatch.CAPTURE_REFUSAL
+    assert all(block["type"] != "image" for block in result["content"])
 
 
 @pytest.mark.parametrize("target", ["linux-x64", "win32-x64"])
@@ -190,6 +247,19 @@ def test_title_listing_drops_unidentified_windows(rig):
     assert "Unidentified window" not in listed and '"target"' not in listed
 
 
+@pytest.mark.parametrize("list_only", [True, False])
+def test_capture_metadata_redacts_private_key_before_serializing(rig, list_only):
+    label = "PRIVATE KEY"
+    title = "Doc\n-----BEGIN " + label + "-----\nfixture-private-body\n-----END " + label + "-----"
+    r = rig(FAKE_CAPTURE_TARGET=json.dumps({"id": 1, "title": title, "app": "Editor", "pid": 4242}))
+    r.d.target = "darwin-arm64"
+    result = r.call("screen_capture", {"window_title": "Doc", "list_only": list_only})
+    output = text(result)
+    assert not result.get("isError")
+    assert "[redacted secret]" in output and "fixture-private-body" not in output
+    assert json.loads(output.split("\n", 1)[1])["target"]["title"] == "Doc\n[redacted secret]"
+
+
 def test_helper_password_error_keeps_only_the_refusal_code(rig, monkeypatch):
     r = rig()
     assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
@@ -202,7 +272,7 @@ def test_helper_password_error_keeps_only_the_refusal_code(rig, monkeypatch):
 def test_terminals_are_look_and_click_only(rig):
     r = rig()
     r.call("get_app_state", {"app": "Terminal"})
-    assert not r.call("click", {"app": "Terminal", "element_index": "0"}).get("isError")
+    assert not r.call("click", {"app": "Terminal", "element_index": "0", "click_method": "accessibility"}).get("isError")
     r.call("get_app_state", {"app": "Terminal"})
     for name, args in (("type_text", {"text": "ls"}), ("press_key", {"key": "Return"}),
                        ("set_value", {"element_index": "0", "value": "x"})):
@@ -214,7 +284,7 @@ def test_privacy_settings_are_look_only(rig):
     r = rig(FAKE_TITLE="Privacy & Security")
     looked = r.call("get_app_state", {"app": "System Settings"})
     assert not looked.get("isError")
-    refused = r.call("click", {"app": "System Settings", "element_index": "0"})
+    refused = r.call("click", {"app": "System Settings", "element_index": "0", "click_method": "accessibility"})
     assert refused["isError"] and "never changes it" in text(refused)
 
 
@@ -230,7 +300,7 @@ def test_secrets_and_clipboard_chords_are_refused_before_asking(rig):
 def test_look_only_grant_refuses_an_action_after_the_upgrade_is_declined(rig):
     r = rig(answers=(LOOK_ONLY, {"action": "decline"}))
     assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
-    refused = r.call("click", {"app": "Editor", "element_index": "0"})
+    refused = r.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"})
     assert refused["isError"] and "only to look" in text(refused)
     assert len(r.cards) == 2
 
@@ -275,7 +345,7 @@ def test_another_chat_gets_a_fresh_helper(rig):
     assert r.d.helper is None
     assert not r.call("get_app_state", {"app": "Editor"}, session="b").get("isError")
     assert r.d.helper.process.pid != first
-    refused = r.call("click", {"app": "Editor", "element_index": "0"}, session="a")
+    refused = r.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"}, session="a")
     assert refused["isError"]
 
 
@@ -360,14 +430,16 @@ def test_an_action_while_another_action_of_the_chat_runs_is_refused(rig):
     second = r.d.admit("type_text", "chat-1")
     assert not first.refused and second.refused
     results = {}
-    runner = threading.Thread(target=lambda: results.update(
-        click=r.call("click", {"app": "Editor", "element_index": "0"}, ticket=first)))
+    click = {"app": "Editor", "element_index": "0", "click_method": "accessibility"}
+    runner = threading.Thread(target=lambda: results.update(click=r.call("click", click, ticket=first)))
     runner.start()
     refused = r.call("type_text", {"app": "Editor", "text": "x"}, ticket=second)
     runner.join(10)
     assert refused["isError"] and text(refused) == OVERLAP_REFUSAL
     assert not results["click"].get("isError"), text(results["click"])
-    # The running action's end lets the next one in.
+    # The server owns the reservation until it commits the response.
+    assert r.d.admit("type_text", "chat-1").refused
+    r.d.release(first)
     assert not r.call("type_text", {"app": "Editor", "text": "x"}).get("isError")
 
 
@@ -386,13 +458,13 @@ def test_looks_and_other_chats_are_not_held_back_by_a_running_action(rig):
 
 
 def test_a_cancel_ends_the_chats_access_helper_and_lock(rig):
-    r = rig(answers=(ALLOW, ALLOW), FAKE_MODE="honor_cancel", FAKE_DELAY="10", FAKE_SLOW_TOOLS="drag")
+    r = rig(answers=(ALLOW, ALLOW), FAKE_MODE="honor_cancel", FAKE_DELAY="10", FAKE_SLOW_TOOLS="click")
     assert not r.call("get_app_state", {"app": "Editor"}, cancel=threading.Event()).get("isError")
     helper = r.d.helper
     cancel = threading.Event()
     threading.Timer(0.3, cancel.set).start()
     began = time.monotonic()
-    result = r.call("drag", {"app": "Editor", "from_x": 1, "from_y": 1, "to_x": 5, "to_y": 5}, cancel=cancel)
+    result = r.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"}, cancel=cancel)
     assert time.monotonic() - began < 6
     assert result["isError"] and text(result) == CANCELLED_CALL
     assert r.d.grants.level("chat-1") == 0 and not r.lock.held and r.d.helper is None and not helper.alive
@@ -407,7 +479,7 @@ def test_a_call_cancelled_before_it_reaches_the_helper_never_starts(rig, tmp_pat
     r.call("get_app_state", {"app": "Editor"})
     cancel = threading.Event()
     cancel.set()
-    result = r.call("click", {"app": "Editor", "element_index": "0"}, cancel=cancel)
+    result = r.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"}, cancel=cancel)
     assert result["isError"] and text(result) == CANCELLED_CALL
     calls = [json.loads(line)["message"]["params"]["name"] for line in log.read_text().splitlines()
              if json.loads(line).get("message", {}).get("method") == "tools/call"]

@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from . import DISPLAY_NAME, SERVER_NAME, __version__, tools
+from . import DISPLAY_NAME, SERVER_NAME, __version__, framing, tools
 from .consent import CARD_TIMEOUT
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -43,10 +43,13 @@ class Server:
 
     # -- output -----------------------------------------------------------
     def send(self, message):
-        line = json.dumps(message, separators=(",", ":"), ensure_ascii=True) + "\n"
+        line = _wire_line(message)
         with self._write_lock:
-            self.writer.write(line)
-            self.writer.flush()
+            self._write(line)
+
+    def _write(self, line):
+        self.writer.write(line)
+        self.writer.flush()
 
     def respond(self, request_id, result=None, error=None):
         message = {"jsonrpc": "2.0", "id": request_id}
@@ -103,7 +106,7 @@ class Server:
                     self.handle(message)
         finally:
             with self._calls_lock:
-                for cancel in self._calls.values():
+                for cancel, _session in self._calls.values():
                     cancel.set()
             self.dispatcher.shutdown()
         return 0
@@ -122,10 +125,10 @@ class Server:
             if "id" not in message or (("result" in message) == ("error" in message)):
                 return
             with self._pending_lock:
-                slot = self._pending.get(message.get("id"))
-            if slot is not None:
-                slot["message"] = message
-                slot["event"].set()
+                slot = self._pending.pop(request_id, None)
+                if slot is not None:
+                    slot["message"] = message
+                    slot["event"].set()
             return
         method = message.get("method")
         if not isinstance(method, str):
@@ -137,7 +140,7 @@ class Server:
         if not isinstance(params, dict):
             if request_id is not None:
                 if method == "tools/call":
-                    self.respond(request_id, {"content": [{"type": "text", "text": "Invalid arguments"}], "isError": True})
+                    self.respond(request_id, framing.error_result("Invalid arguments"))
                 else:
                     self.respond(request_id, error={"code": -32602, "message": "Invalid params"})
             return
@@ -162,58 +165,95 @@ class Server:
         elif method == "tools/list":
             self.respond(request_id, {"tools": self._tools})
         elif method == "tools/call":
-            if request_id is None:
-                return
-            if not isinstance(params.get("name"), str):
+            name = params.get("name")
+            if not isinstance(name, str):
                 self.respond(request_id, error={"code": -32602, "message": "Invalid params"})
                 return
+            arguments = params.get("arguments", {})
+            if not isinstance(arguments, dict):
+                self.respond(request_id, framing.error_result("arguments must be an object"))
+                return
+            session = _session_of(params)
             cancel = threading.Event()
             with self._calls_lock:
-                if request_id in self._calls:
-                    self.respond(None, error={"code": -32600, "message": "Request id already active"})
-                    return
-                self._calls[request_id] = cancel
+                duplicate = request_id in self._calls
+                ending = session is not None and any(
+                    active_session == session and active_cancel.is_set()
+                    for active_cancel, active_session in self._calls.values()
+                )
+                if not duplicate and not ending:
+                    self._calls[request_id] = cancel, session
+            if duplicate:
+                self.respond(None, error={"code": -32600, "message": "Request id already active"})
+                return
+            if ending:
+                self.respond(request_id, framing.error_result("This chat is ending its computer use access. Try again."))
+                return
             # Admitted here, in the reader, so calls are admitted in the order they arrived.
             admit = getattr(self.dispatcher, "admit", None)
-            name = params.get("name") if isinstance(params, dict) else None
-            ticket = admit(name, _session_of(params)) if admit else None
-            threading.Thread(target=self._run_call, args=(request_id, params, cancel, ticket), daemon=True).start()
+            ticket = admit(name, session) if admit else None
+            threading.Thread(target=self._run_call, args=(request_id, name, arguments, session, cancel, ticket),
+                             daemon=True).start()
         elif method == "notifications/cancelled":
             cancelled_id = params.get("requestId")
             if not isinstance(cancelled_id, (str, int)) or isinstance(cancelled_id, bool):
                 return
             with self._calls_lock:
-                cancel = self._calls.get(cancelled_id)
-                if cancel is not None:
-                    cancel.set()
+                active = self._calls.get(cancelled_id)
+                if active is not None:
+                    active[0].set()
         elif method.startswith("notifications/"):
             return
         elif request_id is not None:
             self.respond(request_id, error={"code": -32601, "message": "Method not found"})
 
-    def _run_call(self, request_id, params, cancel, ticket=None):
+    def _run_call(self, request_id, name, arguments, session, cancel, ticket):
         try:
-            session = _session_of(params)
             if ticket is not None:
-                result = self.dispatcher.call(params.get("name"), params.get("arguments"), session, cancel,
-                                              ticket=ticket)
+                result = self.dispatcher.call(name, arguments, session, cancel, ticket=ticket)
             else:
-                result = self.dispatcher.call(params.get("name"), params.get("arguments"), session, cancel)
+                result = self.dispatcher.call(name, arguments, session, cancel)
         except Exception:  # a bug must still answer the call without exposing its details
             self.log("tool call failed")
-            result = {"content": [{"type": "text", "text": f"{DISPLAY_NAME} failed."}],
-                      "isError": True}
-        finally:
+            result = framing.error_result(f"{DISPLAY_NAME} failed.")
+        try:
+            if not cancel.is_set():
+                line = _wire_line({"jsonrpc": "2.0", "id": request_id,
+                                   "result": result if result is not None else {}})
+                # Keep the request cancellable while waiting its turn to write.
+                # Once both locks are held, the reply and cancellation have a single order.
+                with self._write_lock, self._calls_lock:
+                    if not cancel.is_set():
+                        try:
+                            self._write(line)
+                        except (OSError, ValueError):
+                            cancel.set()
+                            raise
+                        self._finish_call(request_id, ticket)
+                        return
+        except (OSError, TypeError, ValueError, RecursionError):
+            self.log("tool response failed")
             with self._calls_lock:
-                self._calls.pop(request_id, None)
-        if cancel.is_set():
-            # A cancelled request is not answered, its late result is dropped, and the cancel
-            # ends the chat's access even when it arrived after the call had finished.
+                cancel.set()
+        try:
             on_cancel = getattr(self.dispatcher, "cancelled", None)
             if on_cancel is not None:
-                on_cancel(_session_of(params))
-            return
-        self.respond(request_id, result)
+                on_cancel(session)
+        except Exception:
+            self.log("tool access cleanup failed")
+        finally:
+            with self._calls_lock:
+                self._finish_call(request_id, ticket)
+
+    def _finish_call(self, request_id, ticket):
+        release = getattr(self.dispatcher, "release", None)
+        if ticket is not None and release is not None:
+            release(ticket)
+        self._calls.pop(request_id)
+
+
+def _wire_line(message):
+    return json.dumps(message, separators=(",", ":"), ensure_ascii=True) + "\n"
 
 
 def _invalid_constant(_value):

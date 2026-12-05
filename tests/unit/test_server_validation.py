@@ -3,7 +3,10 @@ import io
 import json
 import threading
 
+import pytest
+
 from opencomputeruseagent import DISPLAY_NAME
+from opencomputeruseagent import consent
 from opencomputeruseagent.server import ClientRequestError, Server
 
 
@@ -91,6 +94,55 @@ def test_elicitation_error_is_not_exposed():
     server.handle({"jsonrpc": "2.0", "id": request_id, "error": {"message": "secret diagnostic"}})
     thread.join(2)
     assert errors == ["The client could not show the consent question."]
+
+
+def test_first_elicitation_response_declines_even_if_duplicate_accepts():
+    class CardWriter(io.StringIO):
+        def flush(self):
+            request_id = messages(self)[0]["id"]
+            server.handle({"jsonrpc": "2.0", "id": request_id, "result": {"action": "decline"}})
+            server.handle({"jsonrpc": "2.0", "id": request_id, "result": {
+                "action": "accept", "content": {"access": consent.LOOK_AND_ACT},
+            }})
+
+    server = Server(io.StringIO(), CardWriter(), dispatcher_factory=Dispatcher)
+    grants = consent.Grants(server.ask, lambda: True, lambda: None)
+    grants.can_ask = True
+    with pytest.raises(consent.Refusal, match="did not allow"):
+        grants.ensure("fixture-chat", consent.ACT)
+    assert grants.level("fixture-chat") == 0
+
+
+@pytest.mark.parametrize("arguments", [None, [], "text", 0, False])
+def test_malformed_arguments_do_not_reach_admission_or_dispatch(arguments):
+    class TrackingDispatcher(Dispatcher):
+        def admit(self, name, session):
+            pytest.fail("Malformed arguments reached admission")
+
+        def call(self, name, arguments, session, cancel):
+            pytest.fail("Malformed arguments reached dispatch")
+
+    out = io.StringIO()
+    server = Server(io.StringIO(), out, dispatcher_factory=TrackingDispatcher)
+    server.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                   "params": {"name": "fixture", "arguments": arguments}})
+    result = messages(out)[0]["result"]
+    assert result["isError"] and result["content"][0]["text"] == "arguments must be an object"
+    assert not server._calls
+
+
+@pytest.mark.parametrize("fields, expected", [({}, {}), ({"arguments": {"sample": 1}}, {"sample": 1})])
+def test_omitted_arguments_default_to_an_object_and_objects_are_preserved(fields, expected):
+    class RecordingDispatcher(Dispatcher):
+        def call(self, name, arguments, session, cancel):
+            self.arguments = arguments
+            self.entered.set()
+            return {}
+
+    server = Server(io.StringIO(), io.StringIO(), dispatcher_factory=RecordingDispatcher)
+    server.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "fixture", **fields}})
+    assert server.dispatcher.entered.wait(2)
+    assert server.dispatcher.arguments == expected
 
 
 def test_invalid_json_and_surrogate_do_not_stop_reader():

@@ -62,7 +62,7 @@ def test_a_card_before_the_first_look_then_none(install, env):
         assert "App=Editor" in client.text(result)
         assert len(client.cards) == 1
         assert client.cards[0]["requestedSchema"]["properties"]["access"]["default"] == consent.DENY
-        clicked = client.call("click", {"app": "Editor", "element_index": "0"})
+        clicked = client.call("click", {"app": "Editor", "element_index": "0", "click_method": "accessibility"})
         assert not clicked.get("isError"), client.text(clicked)
         assert len(client.cards) == 1
     finally:
@@ -123,7 +123,7 @@ def test_a_batch_of_actions_runs_one_and_refuses_the_rest(install, env):
         assert not client.call("get_app_state", {"app": "Editor"}).get("isError")
         meta = {"biorouter-session-id": "chat-1"}
         # Biorouter sends a batch's calls at once; the first to arrive runs.
-        first = client.send("tools/call", {"name": "click", "arguments": {"app": "Editor", "element_index": "0"},
+        first = client.send("tools/call", {"name": "click", "arguments": {"app": "Editor", "element_index": "0", "click_method": "accessibility"},
                                            "_meta": meta})
         second = client.send("tools/call", {"name": "type_text", "arguments": {"app": "Editor", "text": "x"},
                                             "_meta": meta})
@@ -142,7 +142,7 @@ def test_a_cancelled_action_ends_the_chats_access(tmp_path, env):
     client = Client(root, env, answer=lambda params: ALLOW)
     try:
         assert not client.call("get_app_state", {"app": "Editor"}).get("isError")
-        request_id = client.send("tools/call", {"name": "click", "arguments": {"app": "Editor", "element_index": "0"},
+        request_id = client.send("tools/call", {"name": "click", "arguments": {"app": "Editor", "element_index": "0", "click_method": "accessibility"},
                                                 "_meta": {"biorouter-session-id": "chat-1"}})
         time.sleep(0.3)
         client.notify("notifications/cancelled", {"requestId": request_id, "reason": "operation cancelled"})

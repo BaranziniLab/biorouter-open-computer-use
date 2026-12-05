@@ -26,6 +26,8 @@ CANCELLED_CALL = ("The call was cancelled, so Open Computer Use for Biorouter st
                   "trying anything again.")
 CAPTURE_REFUSAL = ("The window could not be verified, so its image was withheld. Run screen_capture with "
                    "list_only to check the window.")
+LINUX_POINTER_REFUSAL = ("Linux cannot verify which window receives desktop pointer input. Drag and pointer "
+                         "clicks are refused. Use an element_index with click_method set to accessibility.")
 HELPER_REFUSAL = "The helper could not complete the request. Run setup_status to check readiness."
 
 
@@ -102,9 +104,9 @@ class Dispatcher:
         self._stop_helper()
 
     def _stop_helper(self):
-        helper, self.helper, self.helper_owner = self.helper, None, None
-        if helper is not None:
-            helper.stop()
+        if self.helper is not None:
+            self.helper.stop()
+            self.helper, self.helper_owner = None, None
 
     def _helper_for(self, session):
         """The helper for this chat. A chat taking over the desktop gets a fresh helper, so
@@ -115,8 +117,11 @@ class Dispatcher:
         if self.helper is None:
             # A new helper knows no app state, so nothing observed before it counts.
             self.observed = {}
-            self.helper = self.helper_factory(self.payload, environ=self.environ, log=self.log).start()
+            helper = self.helper_factory(self.payload, environ=self.environ, log=self.log)
+            # Retain the handle if startup and its cleanup both fail.
+            self.helper = helper
             self.helper_owner = session
+            self.helper = helper.start()
         return self.helper
 
     # -- one call ---------------------------------------------------------
@@ -125,9 +130,8 @@ class Dispatcher:
         from its reader). An action while another action of the same chat is still in flight
         is refused: Biorouter runs a batch of tool calls at once, so without this rule a batch
         of actions would run in whatever order its threads won the helper, each planned on a
-        state the one before it changed. It also bounds what can still happen after Stop,
-        which Biorouter 1.94.6 does not tell an extension about: at most the one running action
-        finishes, never a queue of them."""
+        state the one before it changed. If a Stop notification arrives, cancellation ends the
+        chat's access. If none arrives, at most the one running action can finish."""
         if tools.kind_of(name) != tools.ACT or not session:
             return Ticket()
         with self._acting_lock:
@@ -149,12 +153,13 @@ class Dispatcher:
             ticket.session = None
 
     def call(self, name, arguments, session, cancel=None, ticket=None):
-        if ticket is None:
+        owns_ticket = ticket is None
+        if owns_ticket:
             ticket = self.admit(name, session)
         try:
             if ticket.refused:
                 return framing.error_result(OVERLAP_REFUSAL)
-            return self._call(name, arguments if arguments is not None else {}, session, cancel)
+            return self._call(name, arguments, session, cancel)
         except consent.Refusal as refusal:
             return framing.error_result(str(refusal))
         except (PayloadError, HelperError) as error:
@@ -166,7 +171,8 @@ class Dispatcher:
                 self.grants.end(session)
             return framing.error_result(CANCELLED_CALL)
         finally:
-            self.release(ticket)
+            if owns_ticket:
+                self.release(ticket)
 
     def _call(self, name, arguments, session, cancel):
         kind = tools.kind_of(name)
@@ -237,6 +243,14 @@ class Dispatcher:
                 return f"{key} must not be blank."
         if name == "press_key" and guard.is_clipboard_chord(arguments.get("key", "")):
             return guard.CLIPBOARD_REFUSAL
+        if self.target.startswith("linux-"):
+            # Linux auto clicks can fall back to a desktop-wide mouse event. Accessibility
+            # clicks either invoke the selected element's action or fail. Scroll uses AT-SPI
+            # text scrolling or page keys after checking focus on the selected element.
+            if name == "drag" or (name == "click" and (
+                    arguments.get("click_method") != "accessibility" or not arguments.get("element_index", "").strip()
+                    or "x" in arguments or "y" in arguments or arguments.get("mouse_button", "left") != "left")):
+                return LINUX_POINTER_REFUSAL
         if name == "screen_capture" and not arguments.get("list_only"):
             if not arguments.get("window_title") or "display" in arguments:
                 return guard.DISPLAY_CAPTURE_REFUSAL
@@ -272,17 +286,39 @@ class Dispatcher:
         facts = window_facts(target)
         if facts is None or type(target.get("id")) is not int or target["id"] <= 0:
             return framing.error_result(CAPTURE_REFUSAL)
-        refusal = self._refuse_facts(facts)
+        executable = host.macos_executable(facts.pid)
+        refusal = self._refuse_capture_owner(facts, executable)
         if refusal:
             return framing.error_result(refusal)
         result = helper.call_tool("screen_capture", arguments, timeout=CALL_TIMEOUT, cancel=cancel)
-        actual = capture_metadata(result).get("target")
+        metadata = capture_metadata(result)
+        actual = metadata.get("target")
         if window_facts(actual) != facts or actual.get("id") != target["id"]:
             return framing.error_result(CAPTURE_REFUSAL)
-        refusal = self._refuse_facts(facts)
+        actual_executable = host.macos_executable(facts.pid)
+        if actual_executable != executable:
+            return framing.error_result(CAPTURE_REFUSAL)
+        refusal = self._refuse_capture_owner(facts, actual_executable)
         if refusal:
             return framing.error_result(refusal)
-        return framing.frame_result(result)
+        content = [block for block in result.get("content") or []
+                   if isinstance(block, dict) and block.get("type") == "image"]
+        return framing.frame_result(capture_result(metadata, content))
+
+    def _refuse_capture_owner(self, facts, executable):
+        refusal = self._refuse_facts(facts)
+        if refusal:
+            return refusal
+        if executable is None:
+            return CAPTURE_REFUSAL
+        if self.identity.get().owns_path(executable):
+            return guard.OWN_REFUSAL
+        names, bundle_id = host.macos_executable_names(executable)
+        for name in names:
+            refusal = self._refuse_facts(guard.Facts(name, bundle_id, facts.pid))
+            if refusal:
+                return refusal
+        return None
 
     def _forget(self, session, app):
         self.observed.get(session, {}).pop(app, None)
@@ -317,18 +353,19 @@ class Dispatcher:
 
     def _filter_list(self, result):
         identity = self.identity.get()
-        content = []
-        for block in result.get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "text":
-                kept = []
-                for line in str(block.get("text", "")).splitlines():
-                    facts = guard.facts_from_list_line(line)
-                    if facts is not None and not (identity.owns(facts) or guard.is_security_prompt(facts)):
-                        kept.append(line)
-                content.append({"type": "text", "text": "\n".join(kept)})
-        if not any(block["text"] for block in content):
+        listing = framing.text_of(result)
+        redacted = guard.redact_secrets(listing).splitlines()
+        original = listing.splitlines()
+        # A multiline redaction changes row boundaries. The remaining lines cannot be
+        # paired with the original identities, so withhold this listing.
+        if len(redacted) != len(original):
             return framing.text_result("No apps available to list.")
-        return {"content": content, "isError": bool(result.get("isError"))}
+        kept = []
+        for line, safe_line in zip(original, redacted):
+            facts = guard.facts_from_list_line(line)
+            if facts is not None and not (identity.owns(facts) or guard.is_security_prompt(facts)):
+                kept.append(safe_line)
+        return framing.text_result("\n".join(kept) if kept else "No apps available to list.")
 
     def _filter_topology(self, result, arguments):
         identity = self.identity.get()
@@ -336,9 +373,17 @@ class Dispatcher:
         if not isinstance(data.get("windows"), list):
             return framing.error_result(CAPTURE_REFUSAL)
 
+        executables = {}
+
         def allowed(window):
             facts = window_facts(window)
-            return facts is not None and not (identity.owns(facts) or guard.is_security_prompt(facts))
+            if facts is None:
+                return False
+            if self.target.startswith("darwin-"):
+                if facts.pid not in executables:
+                    executables[facts.pid] = host.macos_executable(facts.pid)
+                return not self._refuse_capture_owner(facts, executables[facts.pid])
+            return not (identity.owns(facts) or guard.is_security_prompt(facts))
 
         data["windows"] = [w for w in data["windows"] if allowed(w)]
         target = data.pop("target", None)
@@ -348,7 +393,7 @@ class Dispatcher:
                     data["target"] = target
             elif type(target.get("index")) is int:
                 data["target"] = target
-        return {"content": [{"type": "text", "text": json.dumps(data)}], "isError": bool(result.get("isError"))}
+        return capture_result(data)
 
     # -- setup tools ------------------------------------------------------
     def setup_status_result(self):
@@ -457,6 +502,24 @@ def capture_metadata(result):
     return {}
 
 
+def capture_result(metadata, images=()):
+    """Filter decoded metadata strings before serializing them into the tool result."""
+    def redact(value):
+        if isinstance(value, str):
+            return guard.redact_secrets(value)
+        if isinstance(value, dict):
+            return {guard.redact_secrets(key): redact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        return value
+
+    try:
+        body = json.dumps(redact(metadata))
+    except RecursionError:
+        return framing.error_result(CAPTURE_REFUSAL)
+    return {"content": [{"type": "text", "text": body}, *images]}
+
+
 def window_facts(window):
     if not isinstance(window, dict):
         return None
@@ -539,8 +602,8 @@ def linux_checks(target_name, environ):
         except (OSError, subprocess.SubprocessError):
             result["missing_packages"] = ["could not run /usr/bin/python3"]
     if result["session_type"].lower() == "wayland":
-        result["note"] = ("This is a Wayland session: pointer input and capture are not supported. Use an X11 "
-                          "session for clicks by position, drags and window capture.")
+        result["note"] = ("This is a Wayland session. The Linux wrapper allows accessibility clicks only and "
+                          "withholds window images on both X11 and Wayland.")
     if result["missing_packages"]:
         result["install"] = {
             "apt": "sudo apt install python3 python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 at-spi2-core",

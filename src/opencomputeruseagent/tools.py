@@ -27,14 +27,15 @@ TABLE = {
     ),
     "click": (
         ACT,
-        "Clicks an element by index, or at pixel coordinates of the app's latest screenshot.",
+        "Clicks an element by index, or at pixel coordinates of the app's latest screenshot on macOS and Windows. "
+        "On Linux, provide element_index and click_method accessibility.",
         "Click",
     ),
     "perform_secondary_action": (ACT, "Runs a secondary accessibility action an element offers.", "Secondary action"),
     "scroll": (ACT, "Scrolls an element by pages.", "Scroll"),
     "drag": (
         ACT,
-        "Drags between two points of the app's latest screenshot. May move the person's pointer.",
+        "Drags between two points of the app's latest screenshot on macOS and Windows. May move the person's pointer.",
         "Drag",
     ),
     "type_text": (
@@ -78,7 +79,7 @@ PROPERTY_TEXT = {
     "to_y": "End Y in pixels of the app's latest screenshot.",
     "mouse_button": "Mouse button. Default left.",
     "click_count": "Number of clicks. Default 1.",
-    "click_method": "How to click. Leave it out unless a click did not work.",
+    "click_method": "How to click. Linux requires accessibility for element clicks.",
     "action": "The secondary action name, as get_app_state lists it.",
     "direction": "up, down, left or right.",
     "pages": "How far to scroll, in pages of the element. Default 1.",

@@ -15,8 +15,11 @@ process table it cannot read) counts as "the card can be shown", which is the be
 this check existed.
 """
 import os
+import plistlib
 import subprocess
 import sys
+from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from . import procs
 
@@ -34,6 +37,42 @@ TUI_REFUSAL = (
 
 def _base_name(path):
     return os.path.basename(path or "").lower()
+
+
+def macos_executable(pid):
+    """Look up the current executable backing a window owner's PID."""
+    if sys.platform != "darwin" or not 0 < pid <= 0x7fffffff:
+        return None
+    import ctypes
+
+    try:
+        pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath
+        pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        pidpath.restype = ctypes.c_int
+        path = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+        if pidpath(pid, path, len(path)) > 0:
+            executable = os.fsdecode(path.value)
+            if os.path.isabs(executable):
+                return os.path.realpath(executable)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def macos_executable_names(executable):
+    """Executable and enclosing bundle names plus the nearest bundle identifier."""
+    path = Path(executable)
+    bundles = [parent for parent in path.parents if parent.suffix.lower() in (".app", ".appex", ".xpc", ".bundle")]
+    names = [path.name] + [bundle.stem for bundle in bundles]
+    for bundle in bundles:
+        try:
+            with (bundle / "Contents" / "Info.plist").open("rb") as handle:
+                info = plistlib.loads(handle.read(1024 * 1024))
+        except (OSError, ValueError, plistlib.InvalidFileException, ExpatError):
+            continue
+        if isinstance(info, dict) and isinstance(info.get("CFBundleIdentifier"), str):
+            return names, info["CFBundleIdentifier"]
+    return names, None
 
 
 def biorouter_parent(rows=None, pid=None):

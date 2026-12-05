@@ -230,7 +230,8 @@ class Run:
             time.sleep(0.5)
             answers["batch"] = self.answer(sess, card, DENY)
 
-        batch = json.dumps([[f"{extension_id}__click", {"app": app, "element_index": "0"}],
+        batch = json.dumps([[f"{extension_id}__click", {"app": app, "element_index": "0",
+                                                       "click_method": "accessibility"}],
                             [f"{extension_id}__type_text", {"app": app, "text": "x"}]])
         cards, results = self.turn(session, f"CALLS {batch}", deny)
         joined = " ".join(results)

@@ -15,13 +15,16 @@ def test_no_tcc_protected_calls_in_the_wrapper():
         assert not FORBIDDEN.search(text), f"{path.name} names a TCC protected API"
 
 
-def test_the_only_native_macos_call_is_secure_input():
+def test_native_macos_calls_only_check_secure_input_and_process_identity():
     loads = []
     for path in sorted(SOURCE.rglob("*.py")):
         for line in path.read_text(encoding="utf-8").splitlines():
             if "CDLL(" in line or "cdll." in line:
                 loads.append((path.name, line.strip()))
-    assert loads == [("guard.py", 'carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")')]
+    assert loads == [
+        ("guard.py", 'carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")'),
+        ("host.py", 'pidpath = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath'),
+    ]
     guard = (SOURCE / "guard.py").read_text(encoding="utf-8")
     assert "carbon.IsSecureEventInputEnabled" in guard
     assert re.findall(r"carbon\.(\w+)", guard) == ["IsSecureEventInputEnabled"]

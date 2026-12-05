@@ -153,6 +153,15 @@ def main(work: Path) -> None:
     )
     box.pack_start(scroller, True, True, 0)
 
+    # GTK text fields need not expose a click action. These fixture buttons move focus
+    # through a normal accessibility action without sending any desktop pointer events.
+    focus_controls = Gtk.Box(spacing=8)
+    for label, field in (("Focus input", entry), ("Focus password", secret), ("Focus scroll", text)):
+        button = Gtk.Button(label=label)
+        button.connect("clicked", lambda _, target=field: target.grab_focus())
+        focus_controls.pack_start(button, False, False, 0)
+    box.pack_start(focus_controls, False, False, 0)
+
     drop_window = Gtk.Window(title=DROP_TITLE)
     drop_window.set_default_size(320, 120)
     drop_window.move(620, 40)
