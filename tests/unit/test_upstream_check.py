@@ -43,6 +43,24 @@ def test_missing_gh_uses_anonymous_request(monkeypatch):
     assert not request.has_header("Authorization")
 
 
+@pytest.mark.parametrize("stdout", [
+    "fixture_first\nfixture_second\n",
+    "fixture_first\rfixture_second\n",
+    "fixture_first\x00fixture_second\n",
+    "fixture_first fixture_second\n",
+])
+def test_malformed_gh_output_uses_anonymous_request(monkeypatch, capsys, stdout):
+    monkeypatch.setattr(check.subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 0, stdout)))
+    opener = MagicMock()
+    opener.open.return_value.__enter__ = Mock(return_value=io.BytesIO(b'{}'))
+    monkeypatch.setattr(check.urllib.request, "build_opener", Mock(return_value=opener))
+
+    assert check.fetch("https://api.github.com/repos/a/b") == {}
+    request = opener.open.call_args.args[0]
+    assert not request.has_header("Authorization")
+    assert capsys.readouterr() == ("", "")
+
+
 def test_redirects_stay_on_origin_and_do_not_forward_token(monkeypatch):
     monkeypatch.setattr(check.subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 0, "secret\n")))
     opener = MagicMock()

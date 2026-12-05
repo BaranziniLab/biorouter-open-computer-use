@@ -65,11 +65,14 @@ def fetch(url):
     })
     # A token lifts the anonymous rate limit; it is optional and never required.
     try:
-        token = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=5)
+        token = subprocess.run(["gh", "auth", "token"], capture_output=True, encoding="ascii",
+                               errors="replace", timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         token = None
-    if token is not None and token.returncode == 0 and token.stdout.strip():
-        request.add_unredirected_header("Authorization", f"Bearer {token.stdout.strip()}")
+    if token is not None and token.returncode == 0:
+        match = re.fullmatch(r"([A-Za-z0-9_]+)(?:\r?\n)?", token.stdout)
+        if match:
+            request.add_unredirected_header("Authorization", f"Bearer {match.group(1)}")
     opener = urllib.request.build_opener(ApiRedirectHandler())
     with opener.open(request, timeout=30) as response:
         return json.load(response)

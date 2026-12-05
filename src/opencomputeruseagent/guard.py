@@ -213,7 +213,10 @@ class Identity:
             return False
         if pid in self.pids or pid == os.getpid():
             return True
-        exe = self.executables.get(pid, "")
+        return self.owns_path(self.executables.get(pid, ""))
+
+    def owns_path(self, exe):
+        """Whether a resolved executable lies inside a Biorouter install or helper folder."""
         if not exe:
             return False
         norm = _norm(exe)
@@ -242,7 +245,11 @@ class CachedIdentity:
 # Typed credentials (the built-in's refuse_secret_text uses Biorouter's output scanner; this is
 # the same family of shapes).
 SECRET_PATTERNS = [
-    ("private key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----")),
+    ("private key", re.compile(
+        r"-----BEGIN (?P<label>[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----"
+        r".*?(?:-----END (?P=label)-----|\Z)",
+        re.DOTALL,
+    )),
     ("AWS key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
     ("AWS secret", re.compile(r"(?i)\b(?:aws_?)?secret_?access_?key\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9/+]{40}")),
     ("API token", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}")),
