@@ -276,3 +276,24 @@ def test_desktop_lock_is_held_during_reentrant_teardown():
     h.grants.on_owner_end = end_owner
     h.grants.end("c")
     assert not h.held and h.grants.owner is None
+
+
+def test_teardown_failure_keeps_the_desktop_locked_until_cleanup_can_finish():
+    h = Harness([accept(consent.LOOK_AND_ACT)])
+    h.grants.ensure("c", LOOK)
+
+    def fail_cleanup(session):
+        raise RuntimeError("group still active")
+
+    h.grants.on_owner_end = fail_cleanup
+    with pytest.raises(RuntimeError, match="group still active"):
+        h.grants.end("c")
+    assert h.held and h.grants.owner == "c"
+    assert h.grants.level("c") == 0
+    for session in ("c", "other"):
+        with pytest.raises(Refusal, match="working for another chat"):
+            h.grants.ensure(session, LOOK)
+
+    h.grants.on_owner_end = lambda session: None
+    h.grants.end("c")
+    assert not h.held and h.grants.owner is None

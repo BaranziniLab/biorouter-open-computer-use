@@ -16,6 +16,7 @@ START_TIMEOUT = 30.0
 CALL_TIMEOUT = 60.0
 CANCEL_GRACE = 2.0
 PROTOCOL_VERSION = "2025-03-26"
+CREATE_SUSPENDED = 0x00000004
 
 UNCERTAIN = ("The outcome is uncertain: run get_app_state to see what happened before trying again. "
              "Nothing is retried automatically.")
@@ -29,10 +30,21 @@ class Cancelled(Exception):
     pass
 
 
+def _windows_resume_function():
+    import ctypes
+    from ctypes import wintypes
+
+    # Popen closes the initial thread handle. Resume via the process handle.
+    resume = ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes = [wintypes.HANDLE]
+    resume.restype = ctypes.c_long
+    return resume
+
+
 class _WindowsJob:  # pragma: no cover - Windows only
     """A Job Object that ends the helper and everything it started (PowerShell) together."""
 
-    def __init__(self, process):
+    def __init__(self, process, *, resume=False):
         import ctypes
         from ctypes import wintypes
 
@@ -76,9 +88,14 @@ class _WindowsJob:  # pragma: no cover - Windows only
         try:
             if not kernel32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
                 raise OSError("SetInformationJobObject failed")
-            process_handle = kernel32.OpenProcess(0x0001 | 0x0100, False, process.pid)  # TERMINATE | SET_QUOTA
+            access = 0x0001 | 0x0100  # TERMINATE | SET_QUOTA
+            if resume:
+                access |= 0x0800  # SUSPEND_RESUME
+            process_handle = kernel32.OpenProcess(access, False, process.pid)
             if not process_handle or not kernel32.AssignProcessToJobObject(self.handle, process_handle):
                 raise OSError("AssignProcessToJobObject failed")
+            if resume and _windows_resume_function()(process_handle) < 0:
+                raise OSError("NtResumeProcess failed")
         except Exception:
             kernel32.CloseHandle(self.handle)
             self.handle = None
@@ -94,6 +111,28 @@ class _WindowsJob:  # pragma: no cover - Windows only
             self.handle = None
 
 
+def _stop_posix_group(process):
+    # Keep the leader unreaped until the final signal and process-table check.
+    # Its PID pins the identity of the group even after the leader exits.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            break
+        rows = subprocess.run(
+            ["/bin/ps", "-ax", "-o", "pgid=,stat="], capture_output=True, text=True,
+            check=True, timeout=2, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        ).stdout.splitlines()
+        if not any(group == str(process.pid) and state[0] not in "XZ"
+                   for group, state in (row.split() for row in rows if row.strip())):
+            break
+        if time.monotonic() >= deadline:
+            raise HelperError("The helper process group did not stop. " + UNCERTAIN)
+        time.sleep(0.05)
+    process.wait(timeout=2)
+
+
 class Helper:
     """One running helper process. Not shared between chats: the wrapper starts a new one when
     another chat takes the desktop, so no chat ever sees another's app state."""
@@ -105,6 +144,7 @@ class Helper:
         self.private_dir = tempfile.mkdtemp(prefix="ocua-")
         self.process = None
         self._job = None
+        self._stop_lock = threading.Lock()
         self._ids = itertools.count(1)
         self._write_lock = threading.Lock()
         self._slots = {}
@@ -123,14 +163,14 @@ class Helper:
             kwargs = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           env=env, cwd=self.private_dir)
             if sys.platform == "win32":  # pragma: no cover - Windows only
-                kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                kwargs["creationflags"] = 0x08000000 | 0x00000200 | CREATE_SUSPENDED
             else:
                 kwargs["start_new_session"] = True
             self.process = subprocess.Popen(args, **kwargs)
             if sys.platform == "win32":  # pragma: no cover - Windows only
-                self._job = _WindowsJob(self.process)
+                self._job = _WindowsJob(self.process, resume=True)
             self._alive = True
-            threading.Thread(target=self._read_stdout, daemon=True).start()
+            threading.Thread(target=self._read_stdout, args=(self.process.stdout,), daemon=True).start()
             self._handshake()
         except OSError:
             self.stop()
@@ -159,38 +199,32 @@ class Helper:
 
     @property
     def alive(self):
-        return self._alive and self.process is not None and self.process.poll() is None
+        # The stdout reader detects a closed pipe. Polling could reap the POSIX group leader.
+        return self._alive
 
     def stop(self):
-        process, self._alive = self.process, False
-        job, self._job = self._job, None
-        if job is not None:
-            job.terminate()
-        if process is not None and process.poll() is None:
-            if sys.platform != "win32":
-                for sig, wait in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 2.0)):
-                    try:
-                        os.killpg(process.pid, sig)
-                    except (ProcessLookupError, PermissionError):
-                        break
-                    try:
-                        process.wait(timeout=wait)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-            elif job is None:  # no request was sent if job assignment failed
-                process.kill()
+        with self._stop_lock:
+            self._alive = False
             try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
-        self._fail_pending("The helper stopped. " + UNCERTAIN)
-        shutil.rmtree(self.private_dir, ignore_errors=True)
+                process = self.process
+                if process is not None:
+                    if sys.platform != "win32":
+                        _stop_posix_group(process)
+                    else:
+                        if self._job is not None:
+                            self._job.terminate()
+                            self._job = None
+                        elif process.poll() is None:
+                            process.kill()
+                        if process.poll() is None:
+                            process.wait(timeout=2)
+                    self.process = None
+                shutil.rmtree(self.private_dir, ignore_errors=True)
+            finally:
+                self._fail_pending("The helper stopped. " + UNCERTAIN)
 
     # -- protocol ---------------------------------------------------------
-    def _read_stdout(self):
-        stream = self.process.stdout
+    def _read_stdout(self, stream):
         for raw in iter(stream.readline, b""):
             line = raw.decode("utf-8", "replace").strip()
             if not line:
@@ -316,14 +350,14 @@ def run_cli(payload, environ, arguments, timeout=30.0):
                       env=env, cwd=private_dir)
         windows = sys.platform == "win32"
         if windows:  # pragma: no cover - Windows only
-            kwargs["creationflags"] = 0x08000000
+            kwargs["creationflags"] = 0x08000000 | CREATE_SUSPENDED  # CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
         with subprocess.Popen([str(payload.executable), *arguments], **kwargs) as process:
             job = None
             try:
                 if windows:
-                    job = _WindowsJob(process)
+                    job = _WindowsJob(process, resume=True)
                 out, _ = process.communicate(timeout=timeout)
             except BaseException:
                 if not windows:

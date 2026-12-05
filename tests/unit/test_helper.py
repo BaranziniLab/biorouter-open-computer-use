@@ -5,7 +5,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -78,6 +78,28 @@ def test_diagnostics_timeout_ends_the_process_group_and_cleans_up(tmp_path, monk
     assert popen.call_args.kwargs["stderr"] == subprocess.DEVNULL
     assert not Path(popen.call_args.kwargs["cwd"]).exists()
     kill_group.assert_called_once_with(123, signal.SIGKILL)
+
+
+def test_stop_reaps_exited_leader_only_after_owned_group_stops(tmp_path, monkeypatch):
+    h = start(tmp_path)
+    calls = Mock()
+    h.process = Mock(pid=123, poll=calls.poll, wait=calls.wait)
+    h._alive = True
+    calls.poll.side_effect = AssertionError("poll would reap the exited leader")
+    calls.run.side_effect = [
+        Mock(stdout="123 Z\n123 S\n456 S\n"),
+        Mock(stdout="123 Z\n123 Z\n456 S\n"),
+    ]
+    monkeypatch.setattr(helper_module.os, "killpg", calls.killpg)
+    monkeypatch.setattr(helper_module.subprocess, "run", calls.run)
+    monkeypatch.setattr(helper_module.time, "sleep", lambda _: None)
+
+    assert h.alive
+    h.stop()
+    h.stop()
+
+    assert [call[0] for call in calls.mock_calls] == ["killpg", "run", "killpg", "run", "wait"]
+    assert calls.killpg.call_args_list == [call(123, signal.SIGKILL)] * 2
 
 
 def test_a_timeout_ends_the_helper_and_says_the_outcome_is_uncertain(tmp_path):

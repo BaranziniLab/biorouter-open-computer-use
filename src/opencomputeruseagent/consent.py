@@ -8,9 +8,9 @@ counts, and anything else is a refusal.
 
 A grant is keyed by `_meta["biorouter-session-id"]`. It ends after 15 minutes with no call, when
 the wrapper restarts, when a card is cancelled, or when Biorouter cancels a call of that chat
-(`notifications/cancelled`). Biorouter 1.94.6 sends no cancellation when the person presses Stop
-during an ordinary call (only while a card is open, and on its own timeout), so there Stop cannot
-end a grant; the dispatcher limits what can still run after it instead.
+(`notifications/cancelled`). When Biorouter sends that notification after Stop, the extension
+stops the call, ends access and asks again on the next call that needs it. Without a notification,
+at most the action already running can finish.
 """
 import threading
 import time
@@ -137,6 +137,7 @@ class Grants:
         self._asking = WeakValueDictionary()
         self._generation = 0
         self._ending = False
+        self._cleanup_pending = False
 
     def level(self, session):
         with self._lock:
@@ -170,13 +171,13 @@ class Grants:
             # The callback may reenter this object, so block new cards during teardown.
             self._ending = True
             try:
+                self._cleanup_pending = True
                 self.on_owner_end(session)
-            finally:
+                self.release_desktop()
                 self.owner = None
-                try:
-                    self.release_desktop()
-                finally:
-                    self._ending = False
+                self._cleanup_pending = False
+            finally:
+                self._ending = False
 
     def end(self, session):
         with self._lock:
@@ -199,7 +200,7 @@ class Grants:
         with asking:  # one card at a time per chat; a second call waits for the first answer
             with self._lock:
                 self._expire()
-                if self._ending:
+                if self._cleanup_pending:
                     raise Refusal(OTHER_CHAT_REFUSAL)
                 grant = self.grants.get(session)
                 if grant and grant.level >= needed:
