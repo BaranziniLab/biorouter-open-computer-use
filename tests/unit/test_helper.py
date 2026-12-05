@@ -62,22 +62,52 @@ def test_failed_payload_verification_cleans_up_the_private_directory(tmp_path):
     assert not Path(h.private_dir).exists()
 
 
-def test_diagnostics_timeout_ends_the_process_group_and_cleans_up(tmp_path, monkeypatch):
+@pytest.mark.parametrize("timeout", [False, True])
+def test_diagnostics_quiesces_the_group_before_reaping(tmp_path, monkeypatch, timeout):
     write_payload(tmp_path)
     payload = Payload("linux-x64", tmp_path)
-    child = MagicMock(pid=123)
-    child.__enter__.return_value = child
-    child.communicate.side_effect = subprocess.TimeoutExpired("doctor", 1)
+    calls = Mock()
+    child = Mock(pid=123, wait=calls.wait, poll=calls.poll, communicate=calls.communicate)
+    child.stdout.fileno.return_value = 42
+    calls.poll.side_effect = AssertionError("poll would reap the leader")
+    calls.communicate.side_effect = AssertionError("communicate would reap the leader")
+    selector = MagicMock()
+    selector.__enter__.return_value.select.return_value = [] if timeout else [object()]
+    rows = [
+        "123 123 Z\n124 123 S\n456 456 S\n",
+        "123 123 Z\n124 123 Z\n456 456 S\n",
+    ]
+    if not timeout:
+        rows.insert(0, "123 123 Z\n124 123 S\n456 456 S\n")
+    calls.run.side_effect = [Mock(stdout=row) for row in rows]
+    calls.read.side_effect = [b"ready\xff", b""]
+
+    returncode = -signal.SIGKILL if timeout else 7
+
+    def record_exit(*, timeout):
+        child.returncode = returncode
+
+    calls.wait.side_effect = record_exit
     popen = Mock(return_value=child)
-    kill_group = Mock()
     monkeypatch.setattr(helper_module.subprocess, "Popen", popen)
-    monkeypatch.setattr(helper_module.os, "killpg", kill_group)
-    with pytest.raises(subprocess.TimeoutExpired):
-        helper_module.run_cli(payload, SESSION_ENV, ["doctor", "--json"], timeout=1)
+    monkeypatch.setattr(helper_module.subprocess, "run", calls.run)
+    monkeypatch.setattr(helper_module.selectors, "DefaultSelector", Mock(return_value=selector))
+    monkeypatch.setattr(helper_module.os, "read", calls.read)
+    monkeypatch.setattr(helper_module.os, "killpg", calls.killpg)
+    monkeypatch.setattr(helper_module.time, "sleep", lambda _: None)
+    if timeout:
+        with pytest.raises(subprocess.TimeoutExpired):
+            helper_module.run_cli(payload, SESSION_ENV, ["doctor", "--json"], timeout=1)
+    else:
+        assert helper_module.run_cli(payload, SESSION_ENV, ["doctor", "--json"], timeout=1) == (
+            7, "ready\ufffd", "",
+        )
+    capture_calls = [] if timeout else ["read", "read", "run"]
+    assert [entry[0] for entry in calls.mock_calls] == capture_calls + ["killpg", "run", "killpg", "run", "wait"]
     assert popen.call_args.kwargs["start_new_session"] is True
     assert popen.call_args.kwargs["stderr"] == subprocess.DEVNULL
     assert not Path(popen.call_args.kwargs["cwd"]).exists()
-    kill_group.assert_called_once_with(123, signal.SIGKILL)
+    assert calls.killpg.call_args_list == [call(123, signal.SIGKILL)] * 2
 
 
 def test_stop_reaps_exited_leader_only_after_owned_group_stops(tmp_path, monkeypatch):
@@ -87,8 +117,8 @@ def test_stop_reaps_exited_leader_only_after_owned_group_stops(tmp_path, monkeyp
     h._alive = True
     calls.poll.side_effect = AssertionError("poll would reap the exited leader")
     calls.run.side_effect = [
-        Mock(stdout="123 Z\n123 S\n456 S\n"),
-        Mock(stdout="123 Z\n123 Z\n456 S\n"),
+        Mock(stdout="123 123 Z\n124 123 S\n456 456 S\n"),
+        Mock(stdout="123 123 Z\n124 123 Z\n456 456 S\n"),
     ]
     monkeypatch.setattr(helper_module.os, "killpg", calls.killpg)
     monkeypatch.setattr(helper_module.subprocess, "run", calls.run)

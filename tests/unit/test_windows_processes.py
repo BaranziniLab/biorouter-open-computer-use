@@ -21,7 +21,7 @@ class Function:
 def kernel():
     names = ("CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess",
              "QueryFullProcessImageNameW", "CloseHandle", "CreateJobObjectW", "SetInformationJobObject",
-             "AssignProcessToJobObject", "TerminateJobObject")
+             "AssignProcessToJobObject", "TerminateJobObject", "QueryInformationJobObject")
     return SimpleNamespace(**{name: Function() for name in names})
 
 
@@ -38,19 +38,18 @@ def test_process_snapshot_uses_handle_types_and_closes_snapshot(monkeypatch):
     assert api.CloseHandle.argtypes[0] is ctypes.wintypes.HANDLE
 
 
-@pytest.mark.parametrize("failed_call", ["SetInformationJobObject", "OpenProcess", "AssignProcessToJobObject"])
+@pytest.mark.parametrize("failed_call", ["SetInformationJobObject", "AssignProcessToJobObject"])
 def test_job_failure_closes_all_acquired_handles(monkeypatch, failed_call):
     api = kernel()
     job_handle, process_handle = 0x123456789, 0x23456789a
     api.CreateJobObjectW.implementation = lambda *args: job_handle
-    api.OpenProcess.implementation = lambda *args: process_handle
     getattr(api, failed_call).implementation = lambda *args: 0
     monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: api, raising=False)
     with pytest.raises(OSError):
-        helper._WindowsJob(SimpleNamespace(pid=42))
-    closed = [call[0] for call in api.CloseHandle.calls]
-    assert job_handle in closed
-    assert (process_handle in closed) == (failed_call == "AssignProcessToJobObject")
+        helper._WindowsJob(SimpleNamespace(_handle=process_handle))
+    assert api.CloseHandle.calls == [(job_handle,)]
+    expected_assignment = [(job_handle, process_handle)] if failed_call == "AssignProcessToJobObject" else []
+    assert api.AssignProcessToJobObject.calls == expected_assignment
     assert api.AssignProcessToJobObject.argtypes == [ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE]
 
 
@@ -65,13 +64,48 @@ def test_stop_closes_job_even_after_parent_exits(monkeypatch):
     assert instance._job is None
 
 
+@pytest.mark.parametrize("failure", ["terminate", "query", "active", "close"])
+def test_stop_retains_an_unconfirmed_job_until_it_can_be_verified(monkeypatch, failure):
+    api = kernel()
+    job_handle, process_handle = 0x123456789, 0x23456789a
+    api.CreateJobObjectW.implementation = lambda *_: job_handle
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: api, raising=False)
+    monkeypatch.setattr(helper, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(helper.time, "monotonic", Function(iter((0, 3)).__next__))
+    monkeypatch.setattr(helper.time, "sleep", lambda _: None)
+    instance = helper.Helper(SimpleNamespace())
+    instance.process = SimpleNamespace(_handle=process_handle, poll=lambda: 0)
+    job = instance._job = helper._WindowsJob(instance.process)
+    api.TerminateJobObject.implementation = lambda *_: failure != "terminate"
+    api.CloseHandle.implementation = lambda *_: failure != "close"
+
+    def query(handle, info_class, buf, size, returned):
+        assert handle == job_handle and info_class == 1
+        assert size == ctypes.sizeof(buf._obj)
+        buf._obj.ActiveProcesses = 1 if failure == "active" else 0
+        return failure != "query"
+
+    api.QueryInformationJobObject.implementation = query
+    with pytest.raises(OSError):
+        instance.stop()
+    assert instance._job is job and job.handle == job_handle
+    assert instance.process is not None
+    assert bool(api.CloseHandle.calls) == (failure == "close")
+
+    api.TerminateJobObject.implementation = lambda *_: 1
+    api.CloseHandle.implementation = lambda *_: 1
+    failure = None
+    monkeypatch.setattr(helper.time, "monotonic", lambda: 0)
+    instance.stop()
+    assert instance._job is None and instance.process is None and job.handle is None
+
+
 @pytest.mark.parametrize("failure", [None, "assign", "resume"])
 def test_readiness_is_suspended_until_assigned_to_its_job(monkeypatch, failure):
     events = []
     api = kernel()
     job_handle, process_handle = 0x123456789, 0x23456789a
     api.CreateJobObjectW.implementation = lambda *_: job_handle
-    api.OpenProcess.implementation = lambda *_: process_handle
 
     def assign(*args):
         events.append("assign")
@@ -94,14 +128,9 @@ def test_readiness_is_suspended_until_assigned_to_its_job(monkeypatch, failure):
     monkeypatch.setattr(helper, "sys", SimpleNamespace(platform="win32"))
 
     class ReadinessProcess:
-        pid = 42
+        _handle = process_handle
         returncode = None
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            assert self.returncode is not None
+        stdout = SimpleNamespace(close=Function())
 
         def communicate(self, *, timeout):
             assert events == ["spawn", "assign", "resume", "child spawned"]
@@ -114,6 +143,11 @@ def test_readiness_is_suspended_until_assigned_to_its_job(monkeypatch, failure):
         def kill(self):
             events.append("kill")
             self.returncode = 1
+
+        def wait(self, *, timeout):
+            if self.returncode is None:
+                self.returncode = 1
+            return self.returncode
 
     def popen(args, *, creationflags, **kwargs):
         assert creationflags & 0x00000004  # CREATE_SUSPENDED
@@ -132,9 +166,8 @@ def test_readiness_is_suspended_until_assigned_to_its_job(monkeypatch, failure):
         expected = ["spawn", "assign"]
         if failure == "resume":
             expected.append("resume")
-        assert events == expected + ["kill"]
-    assert api.OpenProcess.calls == [(0x0901, False, 42)]
-    assert sorted(call[0] for call in api.CloseHandle.calls) == [job_handle, process_handle]
+        assert events == expected + ["terminate" if failure == "resume" else "kill"]
+    assert api.CloseHandle.calls == [(job_handle,)]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires the Windows native API")

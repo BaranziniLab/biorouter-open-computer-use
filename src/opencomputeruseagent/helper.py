@@ -2,6 +2,7 @@
 import itertools
 import json
 import os
+import selectors
 import shutil
 import signal
 import subprocess
@@ -44,7 +45,7 @@ def _windows_resume_function():
 class _WindowsJob:  # pragma: no cover - Windows only
     """A Job Object that ends the helper and everything it started (PowerShell) together."""
 
-    def __init__(self, process, *, resume=False):
+    def __init__(self, process):
         import ctypes
         from ctypes import wintypes
 
@@ -53,15 +54,18 @@ class _WindowsJob:  # pragma: no cover - Windows only
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
         kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
         kernel32.SetInformationJobObject.restype = wintypes.BOOL
-        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
         kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
         kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                       wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.QueryInformationJobObject.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
         self.kernel32 = kernel32
+        # Popen owns this Windows process handle and keeps it open past process exit.
+        self.process_handle = int(process._handle)
         self.handle = kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise OSError("CreateJobObjectW failed")
@@ -84,31 +88,59 @@ class _WindowsJob:  # pragma: no cover - Windows only
 
         info = EXTENDED()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        process_handle = None
         try:
             if not kernel32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
                 raise OSError("SetInformationJobObject failed")
-            access = 0x0001 | 0x0100  # TERMINATE | SET_QUOTA
-            if resume:
-                access |= 0x0800  # SUSPEND_RESUME
-            process_handle = kernel32.OpenProcess(access, False, process.pid)
-            if not process_handle or not kernel32.AssignProcessToJobObject(self.handle, process_handle):
+            if not kernel32.AssignProcessToJobObject(self.handle, self.process_handle):
                 raise OSError("AssignProcessToJobObject failed")
-            if resume and _windows_resume_function()(process_handle) < 0:
-                raise OSError("NtResumeProcess failed")
         except Exception:
-            kernel32.CloseHandle(self.handle)
-            self.handle = None
+            self._close()
             raise
-        finally:
-            if process_handle:
-                kernel32.CloseHandle(process_handle)
+
+    def resume(self):
+        if _windows_resume_function()(self.process_handle) < 0:
+            raise OSError("NtResumeProcess failed")
 
     def terminate(self):
-        if self.handle:
-            self.kernel32.TerminateJobObject(self.handle, 1)
-            self.kernel32.CloseHandle(self.handle)
-            self.handle = None
+        import ctypes
+        from ctypes import wintypes
+
+        class ACCOUNTING(ctypes.Structure):
+            _fields_ = [("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
+                        ("ThisPeriodTotalUserTime", ctypes.c_int64), ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                        ("TotalPageFaultCount", wintypes.DWORD), ("TotalProcesses", wintypes.DWORD),
+                        ("ActiveProcesses", wintypes.DWORD), ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+        if not self.handle:
+            return
+        if not self.kernel32.TerminateJobObject(self.handle, 1):
+            raise OSError("TerminateJobObject failed")
+        deadline = time.monotonic() + 2
+        accounting = ACCOUNTING()
+        while True:
+            if not self.kernel32.QueryInformationJobObject(
+                    self.handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None):
+                raise OSError("QueryInformationJobObject failed")
+            if accounting.ActiveProcesses == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise OSError("The helper job still has active processes")
+            time.sleep(0.05)
+        self._close()
+
+    def _close(self):
+        if not self.kernel32.CloseHandle(self.handle):
+            raise OSError("CloseHandle failed")
+        self.handle = None
+
+
+def _posix_group_members(pgid, timeout):
+    rows = subprocess.run(
+        ["/bin/ps", "-ax", "-o", "pid=,pgid=,stat="], capture_output=True, text=True,
+        check=True, timeout=timeout, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    ).stdout.splitlines()
+    return {int(pid): state[0] for pid, group, state in (row.split() for row in rows if row.strip())
+            if group == str(pgid)}
 
 
 def _stop_posix_group(process):
@@ -120,15 +152,10 @@ def _stop_posix_group(process):
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             break
-        rows = subprocess.run(
-            ["/bin/ps", "-ax", "-o", "pgid=,stat="], capture_output=True, text=True,
-            check=True, timeout=2, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-        ).stdout.splitlines()
-        if not any(group == str(process.pid) and state[0] not in "XZ"
-                   for group, state in (row.split() for row in rows if row.strip())):
+        if all(state in "XZ" for state in _posix_group_members(process.pid, 2).values()):
             break
         if time.monotonic() >= deadline:
-            raise HelperError("The helper process group did not stop. " + UNCERTAIN)
+            raise OSError("The helper process group did not stop")
         time.sleep(0.05)
     process.wait(timeout=2)
 
@@ -168,7 +195,8 @@ class Helper:
                 kwargs["start_new_session"] = True
             self.process = subprocess.Popen(args, **kwargs)
             if sys.platform == "win32":  # pragma: no cover - Windows only
-                self._job = _WindowsJob(self.process, resume=True)
+                self._job = _WindowsJob(self.process)
+                self._job.resume()
             self._alive = True
             threading.Thread(target=self._read_stdout, args=(self.process.stdout,), daemon=True).start()
             self._handshake()
@@ -338,6 +366,64 @@ class Helper:
         return self.request("tools/call", {"name": name, "arguments": arguments}, timeout=timeout, cancel=cancel)
 
 
+def _read_posix_cli(process, args, timeout):
+    # communicate() waits for the leader and frees its PID before group cleanup.
+    deadline = time.monotonic() + timeout
+    chunks = []
+    with selectors.DefaultSelector() as selector:
+        fd = process.stdout.fileno()
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise subprocess.TimeoutExpired(args, timeout)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    # A process can close stdout early. Observe its exit without reaping it so
+    # that cleanup can preserve the natural return code.
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(args, timeout)
+        try:
+            members = _posix_group_members(process.pid, min(remaining, 2))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(args, timeout) from None
+            raise
+        if members.get(process.pid) in ("X", "Z"):
+            return b"".join(chunks)
+        time.sleep(min(remaining, 0.05))
+
+
+def _stop_cli(process, windows, job):
+    try:
+        for attempt in range(2):
+            try:
+                if not windows:
+                    _stop_posix_group(process)
+                    return
+                if job is not None:
+                    job.terminate()
+                elif process.poll() is None:
+                    process.kill()
+                process.wait(timeout=2)
+                return
+            except (OSError, subprocess.SubprocessError):
+                if attempt:
+                    # Readiness has no persistent owner. Use kill-on-close as
+                    # a last attempt and still report unverified cleanup.
+                    if job is not None and job.handle:
+                        job._close()
+                    raise
+    finally:
+        # An unfinished Windows communicate() reader can hold the stream lock.
+        if not windows or process.returncode is not None:
+            process.stdout.close()
+
+
 def run_cli(payload, environ, arguments, timeout=30.0):
     """Run one helper CLI command (`doctor --json`, `doctor`) with the scrubbed environment."""
     from .payload import helper_environment
@@ -353,24 +439,18 @@ def run_cli(payload, environ, arguments, timeout=30.0):
             kwargs["creationflags"] = 0x08000000 | CREATE_SUSPENDED  # CREATE_NO_WINDOW
         else:
             kwargs["start_new_session"] = True
-        with subprocess.Popen([str(payload.executable), *arguments], **kwargs) as process:
-            job = None
-            try:
-                if windows:
-                    job = _WindowsJob(process, resume=True)
+        args = [str(payload.executable), *arguments]
+        process = subprocess.Popen(args, **kwargs)
+        job = None
+        try:
+            if windows:
+                job = _WindowsJob(process)
+                job.resume()
                 out, _ = process.communicate(timeout=timeout)
-            except BaseException:
-                if not windows:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                elif job is None and process.poll() is None:
-                    process.kill()
-                raise
-            finally:
-                if job is not None:
-                    job.terminate()
-            return process.returncode, out.decode("utf-8", "replace"), ""
+            else:
+                out = _read_posix_cli(process, args, timeout)
+        finally:
+            _stop_cli(process, windows, job)
+        return process.returncode, out.decode("utf-8", "replace"), ""
     finally:
         shutil.rmtree(private_dir, ignore_errors=True)
