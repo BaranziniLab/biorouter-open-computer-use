@@ -170,3 +170,77 @@ def test_failed_response_ends_access_and_releases_active_request(stage):
     assert server.dispatcher.released == ["ticket"]
     assert not server._calls
     assert logs == ["tool response failed"]
+
+
+def test_blocked_response_does_not_block_cancel_for_another_request():
+    class BlockingWriter(io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def write(self, line):
+            self.entered.set()
+            assert self.release.wait(2)
+            return super().write(line)
+
+    out = BlockingWriter()
+    server = Server(io.StringIO(), out, dispatcher_factory=FixtureDispatcher)
+    server.dispatcher.allow_teardown.set()
+    server.handle(fixture_request(7))
+    assert out.entered.wait(2)
+    server.handle(fixture_request(8))
+    second_cancel = server._calls[8][0]
+    finished = threading.Event()
+
+    def cancel_second():
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 8}})
+        finished.set()
+
+    cancellation = threading.Thread(target=cancel_second, daemon=True)
+    cancellation.start()
+    try:
+        assert finished.wait(2)
+        assert second_cancel.is_set()
+    finally:
+        out.release.set()
+    cancellation.join(2)
+    assert not cancellation.is_alive()
+    assert server.dispatcher.done.wait(2)
+    assert server.dispatcher.ended == ["fixture-chat"]
+    assert [json.loads(line)["id"] for line in out.getvalue().splitlines()] == [7]
+
+
+def test_cancel_after_response_commit_keeps_request_reserved_until_write_finishes():
+    class BlockingWriter(io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def write(self, line):
+            self.entered.set()
+            assert self.release.wait(2)
+            return super().write(line)
+
+    out = BlockingWriter()
+    server = Server(io.StringIO(), out, dispatcher_factory=FixtureDispatcher)
+    server.handle(fixture_request(7))
+    assert out.entered.wait(2)
+    cancel = server._calls[7][0]
+    try:
+        server.handle({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}})
+        assert not cancel.is_set()
+        assert 7 in server._calls
+        assert server.dispatcher.released == []
+    finally:
+        out.release.set()
+    for _ in range(40):
+        with server._calls_lock:
+            if 7 not in server._calls:
+                break
+        threading.Event().wait(0.05)
+    assert 7 not in server._calls
+    assert server.dispatcher.released == ["ticket"]
+    assert server.dispatcher.ended == []
+    assert json.loads(out.getvalue().splitlines()[0])["id"] == 7

@@ -33,6 +33,7 @@ class Server:
         self._pending = {}
         self._pending_lock = threading.Lock()
         self._calls = {}
+        self._committed_responses = set()
         self._calls_lock = threading.Lock()
         self._shutdown_condition = threading.Condition()
         self._shutdown_in_progress = False
@@ -234,7 +235,7 @@ class Server:
                 return
             with self._calls_lock:
                 active = self._calls.get(cancelled_id)
-                if active is not None:
+                if active is not None and cancelled_id not in self._committed_responses:
                     active[0].set()
         elif method.startswith("notifications/"):
             return
@@ -254,16 +255,20 @@ class Server:
             if not cancel.is_set():
                 line = _wire_line({"jsonrpc": "2.0", "id": request_id,
                                    "result": result if result is not None else {}})
-                # Keep the request cancellable while waiting its turn to write.
-                # Once both locks are held, the reply and cancellation have a single order.
-                with self._write_lock, self._calls_lock:
-                    if not cancel.is_set():
+                # Commit the reply only after obtaining its turn at the writer.
+                with self._write_lock:
+                    with self._calls_lock:
+                        committed = not cancel.is_set()
+                        if committed:
+                            self._committed_responses.add(request_id)
+                    if committed:
                         try:
                             self._write(line)
                         except (OSError, ValueError):
                             cancel.set()
                             raise
-                        self._finish_call(request_id, ticket)
+                        with self._calls_lock:
+                            self._finish_call(request_id, ticket)
                         return
         except (OSError, TypeError, ValueError, RecursionError):
             self.log("tool response failed")
@@ -284,6 +289,7 @@ class Server:
         if ticket is not None and release is not None:
             release(ticket)
         self._calls.pop(request_id)
+        self._committed_responses.discard(request_id)
         with self._admission_lock:
             self._active_cancels.pop(request_id, None)
 
