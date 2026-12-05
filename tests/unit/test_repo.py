@@ -1,6 +1,7 @@
 """L0 checks that need no build: manifest rules, version lockstep, licences, brand spelling."""
 import importlib.util
 import json
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +32,19 @@ def test_manifest_passes_the_strict_desktop_rules():
 
 def test_versions_agree():
     assert load("version").check() == []
+
+
+def test_checkout_distinguishes_unreleased_source_from_tracked_bundle():
+    source_version = json.loads((ROOT / "manifest.json").read_text())["version"]
+    with zipfile.ZipFile(ROOT / "extensions/opencomputeruseagent.brxt") as bundle:
+        release_version = json.loads(bundle.read("manifest.json"))["version"]
+    readme = (ROOT / "README.md").read_text()
+    source_notice = f"Version {source_version} is unreleased."
+    if source_version != release_version:
+        assert source_notice in readme
+        assert f"The latest release and the bundle tracked here are {release_version}." in readme
+    else:
+        assert source_notice not in readme
 
 
 def test_licences_and_notices_are_present():

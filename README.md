@@ -4,7 +4,10 @@ A Biorouter extension for desktop control using Open Computer Use. It provides a
 computers and apps that Biorouter Copilot does not support. It runs on macOS 14 or later,
 Windows x64, and Linux on X11.
 
-Current version: **0.1.3**
+Current version: **0.1.4**
+
+Version 0.1.4 is unreleased. The latest release and the bundle tracked here are 0.1.3.
+The [source changes](#unreleased-014-source) section describes the differences.
 
 This is a Biorouter extension (`.brxt`). It is **not** Biorouter Copilot and does not replace it.
 Biorouter Copilot is built into Biorouter and should be your first choice. Install this extension
@@ -20,7 +23,7 @@ Try Biorouter Copilot first. Use this fallback in the cases below.
 | An app whose controls Biorouter Copilot cannot read or operate (older toolkits, some proprietary apps) | May fail or return no usable elements | A different accessibility engine. It sometimes works where the built in one does not. |
 | macOS 13 | Supported | Not supported (needs macOS 14 or later). Use Biorouter Copilot. |
 | macOS 14 and later, Windows x64, Ubuntu 24.04 | Supported | Supported, for apps Biorouter Copilot cannot drive |
-| Wayland pointer input | Not offered | Use an X11 session. |
+| Wayland desktop session | Pointer input not offered | This extension requires X11. |
 | No signed in desktop session | Unavailable | Unavailable |
 | `biorouter serve` in a browser | | Does not work: its question to you can only be answered in the desktop app or the terminal |
 
@@ -55,8 +58,8 @@ Try Biorouter Copilot first. Use this fallback in the cases below.
 
 ## Install in Biorouter
 
-- **Install from file:** download `opencomputeruseagent.brxt` from this repository's releases and
-  drop it into Biorouter's **Extensions → Add extension** dialog.
+- **Install from file:** download the released 0.1.3 `opencomputeruseagent.brxt` and drop it
+  into Biorouter's **Extensions → Add extension** dialog.
 - **Terminal:** `biorouter extension install ./opencomputeruseagent.brxt`. In Biorouter 1.94.6 the
   command takes a local file, not a URL.
 - **Browse marketplace:** once it is listed in BAAM, install it from the marketplace in the app.
@@ -86,16 +89,31 @@ Ask in plain language, for example:
 
 The first time it looks at your apps in a chat, a question appears in that chat. Answer it there.
 
+## Unreleased 0.1.4 source
+
+The sections below describe the wrapper in this checkout. The 0.1.3 bundle contains the
+earlier wrapper. It still offers Linux coordinate clicks and drags and automatic click
+fallbacks. It can also return Linux app-state images and Windows or Linux images from
+`screen_capture`. Use the [0.1.3 documentation](https://github.com/BaranziniLab/biorouter-open-computer-use/blob/v0.1.3/README.md)
+for the released bundle's behavior.
+
+The source adds checks on window ownership and tool arguments, tightens consent and
+cancellation handling, filters complete private-key blocks from text, and keeps the
+desktop lock through helper cleanup.
+
 ## Tools
 
 1. `list_apps`: lists running and recently used apps. Biorouter's own windows are left out.
 2. `get_app_state`: an app's key window as an accessibility tree. Includes a screenshot on macOS
    and Windows when the helper can capture the window.
-3. `screen_capture`: list windows with `list_only` or capture a single window by title on macOS.
-4. `click`: an element by index, or a point of the app's latest screenshot.
+3. `screen_capture`: list windows with `list_only` or capture a single window by title on macOS
+   after checking the owner's identity.
+4. `click`: an element by index, or a point of the app's latest screenshot on macOS and Windows.
+   On Linux, specify an element index and `click_method: accessibility`.
 5. `perform_secondary_action`: a secondary accessibility action an element offers.
 6. `scroll`: scrolls an element by pages.
-7. `drag`: between two points of the app's latest screenshot. May move your pointer.
+7. `drag`: between two points of the app's latest screenshot on macOS and Windows.
+   May move your pointer.
 8. `type_text`: types into the field `element_index` names, moving the keyboard there first;
    without it, into the field the last click aimed at, else the focused field. Never into password
    fields or terminals.
@@ -127,13 +145,10 @@ and **Allow looking and acting**. If you allow only looking, the first action as
   cannot show the question and would cancel the whole turn, so the extension notices that
   interface, asks nothing, and tells the model why; the turn goes on.
 - Scheduled and unattended runs cannot answer it, so the extension refuses there.
-- **Stop does not interrupt a running call.** Biorouter 1.94.6 does not tell an extension when you
-  press Stop during an ordinary call. The action already running can finish, Biorouter drops
-  its late result, and the next call in that chat still has its answer. Because the extension runs one action at a time per
-  chat and refuses an action sent while another is running, a batch of actions cannot keep going
-  after Stop: at most the one running action completes. Stop while the question is open does
-  cancel it. When Biorouter does send a cancel (on its own timeout, and in any version that passes
-  Stop on), the extension stops the call, ends the chat's access and asks again next time.
+- **Stop.** When the extension receives a cancellation for an active call, it stops the call,
+  discards its pending reply, and ends the chat's access. The next call asks again. If no
+  cancellation arrives, the current action may finish. The extension refuses overlapping
+  actions in the same chat.
 
 ## What it refuses
 
@@ -150,6 +165,8 @@ and **Allow looking and acting**. If you allow only looking, the first action as
 - Keys, text, drops and menu actions in terminals. Looking, clicking and scrolling there are allowed.
 - Changes in privacy, security, users and sign in settings. Looking is allowed.
 - Copy, cut and paste chords, and whole display capture.
+- Linux coordinate clicks, mouse fallback for element clicks, and drags. The system pointer can
+  reach a different window when windows overlap.
 - An action without a fresh `get_app_state` of that app in the same chat. A failed or uncertain
   action counts as a change.
 - An action sent while another action of the same chat is still running. Send them one at a time.
@@ -172,9 +189,10 @@ says so. It is a Public extension in Biorouter's privacy tiers. Recognized token
 output are filtered, but screenshots may still contain secrets. Biorouter also scans tool results
 for secrets before the model sees them.
 
-The wrapper can withhold screenshots that could show other apps. Linux app state returns the
-accessibility tree without pixels because the helper crops the desktop. On Windows, use
-`get_app_state` for a window screenshot.
+The source wrapper withholds screenshots in paths that can include other apps. Linux app
+state returns the accessibility tree without pixels because the helper crops the desktop.
+On Windows, use `get_app_state` for a window screenshot. On macOS, title-based capture
+requires an identifiable window owner at both listing and capture.
 
 Consent and tool restrictions apply to calls made through the wrapper. The helper runs with the
 signed-in user's permissions. Payload hashes detect changes against the installed manifest.
@@ -189,8 +207,7 @@ token for that API.
 - **Linux: "needs a signed in desktop session".** Run Biorouter from your desktop session, where
   `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS` and `DISPLAY` are set.
 - **Linux: missing packages.** Run `setup_status` and install what it lists (see Requirements).
-- **Wayland.** Clicks by position and drags need X11. Choose an X11 session at
-  sign in.
+- **Wayland.** Choose an X11 session at sign in.
 - **macOS: permission seems granted but the helper still asks.** An ad hoc signed development
   build gets its own entry in System Settings. Remove the old "Open Computer Use Agent" entries
   and grant the installed one again.
