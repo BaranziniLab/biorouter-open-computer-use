@@ -32,9 +32,11 @@ class Server:
         self._pending = {}
         self._pending_lock = threading.Lock()
         self._calls = {}
-        self._calls_lock = threading.RLock()
+        self._calls_lock = threading.Lock()
+        self._shutdown_condition = threading.Condition()
         self._shutdown_in_progress = False
         self._shutdown_complete = False
+        self._shutting_down = False
         self.client_capabilities = {}
         if dispatcher_factory is None:
             from .dispatch import Dispatcher
@@ -111,12 +113,14 @@ class Server:
         return 0
 
     def shutdown(self):
-        if self._shutdown_complete:
-            return True
-        if self._shutdown_in_progress:
-            return False
-        self._shutdown_in_progress = True
+        with self._shutdown_condition:
+            while self._shutdown_in_progress and not self._shutdown_complete:
+                self._shutdown_condition.wait()
+            if self._shutdown_complete:
+                return
+            self._shutdown_in_progress = True
         with self._calls_lock:
+            self._shutting_down = True
             for cancel, _session in self._calls.values():
                 cancel.set()
         while True:
@@ -126,8 +130,10 @@ class Server:
                 self.log("helper shutdown failed; retrying")
                 time.sleep(1)
             else:
-                self._shutdown_complete = True
-                return True
+                with self._shutdown_condition:
+                    self._shutdown_complete = True
+                    self._shutdown_condition.notify_all()
+                return
 
     def handle(self, message):
         if not isinstance(message, dict):
@@ -199,8 +205,12 @@ class Server:
                     active_session == session and active_cancel.is_set()
                     for active_cancel, active_session in self._calls.values()
                 )
-                if not duplicate and not ending:
+                shutting_down = self._shutting_down
+                if not duplicate and not ending and not shutting_down:
                     self._calls[request_id] = cancel, session
+            if shutting_down:
+                self.respond(request_id, framing.error_result("Computer use is shutting down."))
+                return
             if duplicate:
                 self.respond(None, error={"code": -32600, "message": "Request id already active"})
                 return
@@ -299,9 +309,24 @@ def run_stdio():
     sys.stdout = sys.stderr
     server = Server(reader, writer, log=_log)
 
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+
     def stop(_signum, _frame):
-        if server.shutdown():
-            os._exit(0)
+        try:
+            os.write(write_fd, b"x")
+        except (BlockingIOError, OSError):
+            pass
+
+    def stop_on_signal():
+        try:
+            if os.read(read_fd, 1):
+                server.shutdown()
+                os._exit(0)
+        finally:
+            os.close(read_fd)
+
+    threading.Thread(target=stop_on_signal, daemon=True).start()
 
     import signal
 

@@ -10,9 +10,7 @@ from opencomputeruseagent.server import Server
 class RetryingDispatcher:
     def __init__(self, ask, log):
         self.attempts = 0
-        self.server = None
         self.owner_held = True
-        self.reentrant_result = None
 
     def startup(self):
         pass
@@ -20,17 +18,15 @@ class RetryingDispatcher:
     def shutdown(self):
         self.attempts += 1
         if self.attempts == 1:
-            self.reentrant_result = self.server.shutdown()
             raise RuntimeError("unconfirmed helper teardown")
         self.owner_held = False
 
 
-def test_eof_retries_teardown_before_return_and_ignores_reentrant_shutdown(monkeypatch):
+def test_eof_retries_teardown_before_return(monkeypatch):
     output = io.StringIO()
     logs = []
     sleeps = []
     server = Server(io.StringIO(), output, dispatcher_factory=RetryingDispatcher, log=logs.append)
-    server.dispatcher.server = server
     pending = threading.Event()
     server._calls[1] = (pending, "session")
 
@@ -42,17 +38,21 @@ def test_eof_retries_teardown_before_return_and_ignores_reentrant_shutdown(monke
     monkeypatch.setattr(server_module.time, "sleep", wait_for_retry)
     assert server.serve() == 0
     assert server.dispatcher.attempts == 2
-    assert server.dispatcher.reentrant_result is False
     assert sleeps == [1]
     assert logs == ["helper shutdown failed; retrying"]
     assert not server.dispatcher.owner_held
-    assert server.shutdown() is True
+    server.shutdown()
     assert server.dispatcher.attempts == 2
 
 
-def test_repeated_signal_waits_for_the_in_progress_shutdown(monkeypatch):
+def test_signal_during_event_set_never_reenters_shutdown(monkeypatch):
     handlers = {}
+    exited = threading.Event()
     exit_calls = []
+    cancellation = threading.Event()
+    real_set = cancellation.set
+    shutdown_started = threading.Event()
+    shutdown_release = threading.Event()
     dispatcher_calls = []
 
     class Streams:
@@ -61,29 +61,73 @@ def test_repeated_signal_waits_for_the_in_progress_shutdown(monkeypatch):
 
     class SignalServer:
         def __init__(self, reader, writer, log):
-            self.shutting_down = False
+            pass
 
         def shutdown(self):
-            if self.shutting_down:
-                return False
-            self.shutting_down = True
             dispatcher_calls.append("started")
-            handlers[signal.SIGTERM](signal.SIGTERM, None)
-            assert not exit_calls
+            cancellation.set()
+            shutdown_started.set()
+            assert shutdown_release.wait(2)
             dispatcher_calls.append("confirmed")
-            return True
 
         def serve(self):
             handlers[signal.SIGTERM](signal.SIGTERM, None)
+            assert shutdown_started.wait(2)
+            assert not exited.is_set()
+            shutdown_release.set()
+            assert exited.wait(2)
             return 0
 
+    def signal_during_set():
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        real_set()
+
+    def record_exit(code):
+        exit_calls.append(code)
+        exited.set()
+
+    monkeypatch.setattr(cancellation, "set", signal_during_set)
     monkeypatch.setattr(server_module.sys, "stdin", Streams())
     monkeypatch.setattr(server_module.sys, "stdout", Streams())
     monkeypatch.setattr(server_module, "open", lambda *args, **kwargs: io.StringIO(), raising=False)
     monkeypatch.setattr(server_module, "Server", SignalServer)
     monkeypatch.setattr(signal, "signal", lambda name, handler: handlers.__setitem__(name, handler))
-    monkeypatch.setattr(server_module.os, "_exit", exit_calls.append)
+    monkeypatch.setattr(server_module.os, "_exit", record_exit)
 
     assert server_module.run_stdio() == 0
+    assert cancellation.is_set()
     assert dispatcher_calls == ["started", "confirmed"]
     assert exit_calls == [0]
+
+
+def test_eof_waits_for_concurrent_signal_cleanup():
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    class BlockingDispatcher(RetryingDispatcher):
+        def shutdown(self):
+            self.attempts += 1
+            started.set()
+            assert release.wait(2)
+            self.owner_held = False
+
+    server = Server(io.StringIO(), io.StringIO(), dispatcher_factory=BlockingDispatcher)
+    worker = threading.Thread(target=server.shutdown, daemon=True)
+    worker.start()
+    assert started.wait(2)
+
+    def serve():
+        server.serve()
+        finished.set()
+
+    reader = threading.Thread(target=serve, daemon=True)
+    reader.start()
+    assert not finished.wait(0.05)
+    assert server.dispatcher.owner_held
+    release.set()
+    assert finished.wait(2)
+    worker.join(2)
+    assert not worker.is_alive()
+    assert server.dispatcher.attempts == 1
+    assert not server.dispatcher.owner_held
