@@ -32,7 +32,9 @@ class Server:
         self._pending = {}
         self._pending_lock = threading.Lock()
         self._calls = {}
-        self._calls_lock = threading.Lock()
+        self._calls_lock = threading.RLock()
+        self._shutdown_in_progress = False
+        self._shutdown_complete = False
         self.client_capabilities = {}
         if dispatcher_factory is None:
             from .dispatch import Dispatcher
@@ -105,11 +107,27 @@ class Server:
                 else:
                     self.handle(message)
         finally:
-            with self._calls_lock:
-                for cancel, _session in self._calls.values():
-                    cancel.set()
-            self.dispatcher.shutdown()
+            self.shutdown()
         return 0
+
+    def shutdown(self):
+        if self._shutdown_complete:
+            return True
+        if self._shutdown_in_progress:
+            return False
+        self._shutdown_in_progress = True
+        with self._calls_lock:
+            for cancel, _session in self._calls.values():
+                cancel.set()
+        while True:
+            try:
+                self.dispatcher.shutdown()
+            except Exception:
+                self.log("helper shutdown failed; retrying")
+                time.sleep(1)
+            else:
+                self._shutdown_complete = True
+                return True
 
     def handle(self, message):
         if not isinstance(message, dict):
@@ -282,15 +300,12 @@ def run_stdio():
     server = Server(reader, writer, log=_log)
 
     def stop(_signum, _frame):
-        # Biorouter ends an extension with a signal; end the helper with it, not after it.
-        try:
-            server.dispatcher.shutdown()
-        finally:
+        if server.shutdown():
             os._exit(0)
 
     import signal
 
-    for name in ("SIGTERM", "SIGHUP"):
+    for name in ("SIGTERM", "SIGHUP", "SIGINT"):
         if hasattr(signal, name):
             try:
                 signal.signal(getattr(signal, name), stop)
@@ -299,5 +314,5 @@ def run_stdio():
     try:
         return server.serve()
     except KeyboardInterrupt:
-        server.dispatcher.shutdown()
+        server.shutdown()
         return 0
