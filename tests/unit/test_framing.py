@@ -1,3 +1,7 @@
+import json
+
+import pytest
+
 from opencomputeruseagent import DISPLAY_NAME, framing
 
 
@@ -24,3 +28,39 @@ def test_known_secrets_are_redacted_in_text_labels_and_errors():
     framed = framing.frame_result(answer, token)["content"][0]["text"]
     assert token not in framed and framed.count("[redacted secret]") == 2
     assert token not in framing.error_result(f"error {token}")["content"][0]["text"]
+
+
+@pytest.mark.parametrize("split_marker", [False, True])
+@pytest.mark.parametrize("closed", [False, True])
+def test_private_key_between_text_blocks_is_withheld(monkeypatch, split_marker, closed):
+    start, label = "-----BEGIN ", "PRIVATE KEY-----"
+    first, second = (start, label) if split_marker else (start + label, "")
+    fixture_body = "synthetic key payload"
+    closing = "\n-----END " + label if closed else ""
+    image = {"type": "image", "data": "AAAA", "mimeType": "image/png"}
+    result = {"content": [
+        {"type": "text", "text": first},
+        image,
+        {"type": "text", "text": second + "\n" + fixture_body},
+        {"type": "text", "text": closing + "\npublic tail"},
+    ]}
+    monkeypatch.setattr(framing, "TEXT_CAP", len("[redacted secret]"))
+
+    framed = framing.frame_result(result)
+
+    assert [block["type"] for block in framed["content"]] == ["text", "image"]
+    assert framed["content"][0]["text"].split("\n", 1)[1] == "[redacted secret]"
+    assert framed["content"][1] == image
+    assert fixture_body not in json.dumps(framed)
+
+
+def test_ordinary_text_blocks_keep_their_order_with_images():
+    image = {"type": "image", "data": "AAAA", "mimeType": "image/png"}
+    result = {"content": [
+        {"type": "text", "text": "first"}, image, {"type": "text", "text": "second"},
+    ]}
+    assert framing.frame_result(result)["content"] == [
+        {"type": "text", "text": framing.frame_text("first")},
+        image,
+        {"type": "text", "text": framing.frame_text("second")},
+    ]

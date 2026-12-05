@@ -26,6 +26,7 @@ CANCELLED_CALL = ("The call was cancelled, so Open Computer Use for Biorouter st
                   "trying anything again.")
 CAPTURE_REFUSAL = ("The window could not be verified, so its image was withheld. Run screen_capture with "
                    "list_only to check the window.")
+STATE_IDENTITY_REFUSAL = "The app owner could not be verified, so its state was withheld. Run get_app_state again."
 LINUX_POINTER_REFUSAL = ("Linux cannot verify which window receives desktop pointer input. Drag and pointer "
                          "clicks are refused. Use an element_index with click_method set to accessibility.")
 HELPER_REFUSAL = "The helper could not complete the request. Run setup_status to check readiness."
@@ -43,8 +44,8 @@ DETECT = object()
 
 
 class Observation:
-    def __init__(self, facts, title):
-        self.facts, self.title = facts, title
+    def __init__(self, facts, title, executable):
+        self.facts, self.title, self.executable = facts, title, executable
 
 
 class Dispatcher:
@@ -263,20 +264,30 @@ class Dispatcher:
         observation = self.observed.get(session, {}).get(app)
         if observation is None:
             return STALE_REFUSAL
-        refusal = self._refuse_facts(observation.facts, observation.title)
-        if refusal:
-            return refusal
-        if name in guard.KEYBOARD_LIKE and guard.is_terminal(observation.facts):
-            return guard.TERMINAL_REFUSAL
-        if guard.is_privacy_settings(observation.facts, observation.title):
-            return guard.PRIVACY_SETTINGS_REFUSAL
-        return None
+        executable = None
+        if self.target.startswith("darwin-"):
+            executable = host.macos_executable(observation.facts.pid)
+            if executable is None or executable != observation.executable:
+                self._forget(session, app)
+                return STALE_REFUSAL
+        return self._refuse_facts(observation.facts, executable=executable, action=name, title=observation.title)
 
-    def _refuse_facts(self, facts, title=None):
-        if self.identity.get().owns(facts):
+    def _refuse_facts(self, facts, *, executable=None, action=None, title=None):
+        identity = self.identity.get()
+        candidates = [facts]
+        if executable is not None:
+            if identity.owns_path(executable):
+                return guard.OWN_REFUSAL
+            names, bundle_id = host.macos_executable_names(executable)
+            candidates.extend(guard.Facts(name, bundle_id, facts.pid) for name in names)
+        if any(identity.owns(candidate) for candidate in candidates):
             return guard.OWN_REFUSAL
-        if guard.is_security_prompt(facts):
+        if any(guard.is_security_prompt(candidate) for candidate in candidates):
             return guard.SECURITY_PROMPT_REFUSAL
+        if action in guard.KEYBOARD_LIKE and any(guard.is_terminal(candidate) for candidate in candidates):
+            return guard.TERMINAL_REFUSAL
+        if action and any(guard.is_privacy_settings(candidate, title) for candidate in candidates):
+            return guard.PRIVACY_SETTINGS_REFUSAL
         return None
 
     def _capture(self, helper, arguments, cancel):
@@ -287,9 +298,11 @@ class Dispatcher:
         if facts is None or type(target.get("id")) is not int or target["id"] <= 0:
             return framing.error_result(CAPTURE_REFUSAL)
         executable = host.macos_executable(facts.pid)
-        refusal = self._refuse_capture_owner(facts, executable)
+        refusal = self._refuse_facts(facts, executable=executable)
         if refusal:
             return framing.error_result(refusal)
+        if executable is None:
+            return framing.error_result(CAPTURE_REFUSAL)
         result = helper.call_tool("screen_capture", arguments, timeout=CALL_TIMEOUT, cancel=cancel)
         metadata = capture_metadata(result)
         actual = metadata.get("target")
@@ -298,27 +311,12 @@ class Dispatcher:
         actual_executable = host.macos_executable(facts.pid)
         if actual_executable != executable:
             return framing.error_result(CAPTURE_REFUSAL)
-        refusal = self._refuse_capture_owner(facts, actual_executable)
+        refusal = self._refuse_facts(facts, executable=actual_executable)
         if refusal:
             return framing.error_result(refusal)
         content = [block for block in result.get("content") or []
                    if isinstance(block, dict) and block.get("type") == "image"]
         return framing.frame_result(capture_result(metadata, content))
-
-    def _refuse_capture_owner(self, facts, executable):
-        refusal = self._refuse_facts(facts)
-        if refusal:
-            return refusal
-        if executable is None:
-            return CAPTURE_REFUSAL
-        if self.identity.get().owns_path(executable):
-            return guard.OWN_REFUSAL
-        names, bundle_id = host.macos_executable_names(executable)
-        for name in names:
-            refusal = self._refuse_facts(guard.Facts(name, bundle_id, facts.pid))
-            if refusal:
-                return refusal
-        return None
 
     def _forget(self, session, app):
         self.observed.get(session, {}).pop(app, None)
@@ -343,17 +341,28 @@ class Dispatcher:
             if name in NEEDS_OBSERVATION and state_text.strip() == "ok":
                 return framing.text_result("The action completed. Run get_app_state again before the next action.")
             return framing.error_result("The helper did not identify the app. Run get_app_state again.")
-        refusal = self._refuse_facts(facts, title)
+        executable = None
+        if self.target.startswith("darwin-"):
+            executable = host.macos_executable(facts.pid)
+            prior = self.observed.get(session, {}).get(app)
+            if executable is None or (name in NEEDS_OBSERVATION and (
+                    prior is None or facts.pid != prior.facts.pid or executable != prior.executable)):
+                self._forget(session, app)
+                return framing.error_result(STATE_IDENTITY_REFUSAL)
+        refusal = self._refuse_facts(facts, executable=executable)
         if refusal:
             self._forget(session, app)
             return framing.error_result(refusal)
-        self.observed.setdefault(session, {})[app] = Observation(facts, title)
+        self.observed.setdefault(session, {})[app] = Observation(facts, title, executable)
         # The Linux helper crops the root window, so a screenshot can contain other apps.
         return framing.frame_result(result, facts.name, allow_images=not self.target.startswith("linux-"))
 
     def _filter_list(self, result):
         identity = self.identity.get()
-        listing = framing.text_of(result)
+        blocks = framing.text_blocks(result)
+        if framing.has_split_secret(blocks):
+            return framing.text_result("No apps available to list.")
+        listing = "\n".join(blocks)
         redacted = guard.redact_secrets(listing).splitlines()
         original = listing.splitlines()
         # A multiline redaction changes row boundaries. The remaining lines cannot be
@@ -382,7 +391,8 @@ class Dispatcher:
             if self.target.startswith("darwin-"):
                 if facts.pid not in executables:
                     executables[facts.pid] = host.macos_executable(facts.pid)
-                return not self._refuse_capture_owner(facts, executables[facts.pid])
+                executable = executables[facts.pid]
+                return executable is not None and not self._refuse_facts(facts, executable=executable)
             return not (identity.owns(facts) or guard.is_security_prompt(facts))
 
         data["windows"] = [w for w in data["windows"] if allowed(w)]

@@ -144,6 +144,56 @@ def test_biorouters_own_window_is_withheld(rig):
     assert "App=Editor" not in json.dumps(result)
 
 
+def test_macos_state_withholds_localized_protected_owner_without_bundle_id(rig, monkeypatch):
+    r = rig()
+    r.d.target = "darwin-arm64"
+    monkeypatch.setattr(host, "macos_executable",
+                        lambda pid: "/System/Library/CoreServices/SecurityAgent.app/Contents/MacOS/SecurityAgent")
+    result = r.call("get_app_state", {"app": "Authentification"})
+    assert result["isError"] and text(result) == guard.SECURITY_PROMPT_REFUSAL
+    assert all(block["type"] != "image" for block in result["content"])
+    assert r.d.observed == {}
+
+
+def test_macos_state_withholds_content_when_owner_is_unknown(rig, monkeypatch):
+    r = rig()
+    r.d.target = "darwin-arm64"
+    monkeypatch.setattr(host, "macos_executable", lambda pid: None)
+    result = r.call("get_app_state", {"app": "Editor"})
+    assert result["isError"] and text(result) == dispatch.STATE_IDENTITY_REFUSAL
+    assert all(block["type"] != "image" for block in result["content"])
+    assert r.d.observed == {}
+
+
+@pytest.mark.parametrize("replacement", [None, "/Applications/Other.app/Contents/MacOS/Other"])
+def test_macos_action_discards_observation_when_owner_changes_or_disappears(rig, monkeypatch, replacement):
+    r = rig()
+    r.d.target = "darwin-arm64"
+    assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
+    monkeypatch.setattr(host, "macos_executable", lambda pid: replacement)
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("action reached the helper after its observed owner could no longer be verified")
+
+    monkeypatch.setattr(r.d.helper, "call_tool", unexpected_call)
+    result = r.call("click", {"app": "Editor", "element_index": "0"})
+    assert result["isError"] and text(result) == dispatch.STALE_REFUSAL
+    assert "Editor" not in r.d.observed["chat-1"]
+
+
+def test_macos_action_withholds_returned_state_when_owner_changes_during_call(rig, monkeypatch):
+    r = rig()
+    r.d.target = "darwin-arm64"
+    original = "/Applications/Editor.app/Contents/MacOS/Editor"
+    path = iter((original, original, "/Applications/Other.app/Contents/MacOS/Other"))
+    monkeypatch.setattr(host, "macos_executable", lambda pid: next(path))
+    assert not r.call("get_app_state", {"app": "Editor"}).get("isError")
+    result = r.call("click", {"app": "Editor", "element_index": "0"})
+    assert result["isError"] and text(result) == dispatch.STATE_IDENTITY_REFUSAL
+    assert all(block["type"] != "image" for block in result["content"])
+    assert "Editor" not in r.d.observed["chat-1"]
+
+
 def test_naming_biorouter_is_refused_before_any_card(rig):
     r = rig()
     for app in ("Biorouter", "com.electron.biorouter", "Open Computer Use Agent"):
@@ -170,6 +220,16 @@ def test_list_apps_never_parses_lines_inside_a_private_key_block(rig):
             "-----END " + label + "-----")
     listed = text(r.call("list_apps"))
     assert "fixture-private-body" not in listed
+
+
+def test_list_apps_withholds_a_private_key_split_across_list_blocks(rig):
+    r = rig()
+    result = {"content": [
+        {"type": "text", "text": "-----BE"},
+        {"type": "text", "text": "GIN PRIVATE KEY-----"},
+        {"type": "text", "text": "Fixture body -- Editor [running, pid=8, window=Doc]"},
+    ]}
+    assert text(r.d._filter_list(result)) == "No apps available to list."
 
 
 def test_display_capture_is_refused_and_window_capture_checked(rig):
