@@ -7,6 +7,7 @@ its own thread so the reader keeps taking messages, the card's answer among them
 import itertools
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -36,6 +37,8 @@ class Server:
         self._shutdown_condition = threading.Condition()
         self._shutdown_in_progress = False
         self._shutdown_complete = False
+        self._admission_lock = threading.Lock()
+        self._active_cancels = {}
         self._shutting_down = False
         self.client_capabilities = {}
         if dispatcher_factory is None:
@@ -119,10 +122,11 @@ class Server:
             if self._shutdown_complete:
                 return
             self._shutdown_in_progress = True
-        with self._calls_lock:
+        with self._admission_lock:
             self._shutting_down = True
-            for cancel, _session in self._calls.values():
-                cancel.set()
+            cancellations = list(self._active_cancels.values())
+        for cancel in cancellations:
+            cancel.set()
         while True:
             try:
                 self.dispatcher.shutdown()
@@ -205,9 +209,11 @@ class Server:
                     active_session == session and active_cancel.is_set()
                     for active_cancel, active_session in self._calls.values()
                 )
-                shutting_down = self._shutting_down
-                if not duplicate and not ending and not shutting_down:
-                    self._calls[request_id] = cancel, session
+                with self._admission_lock:
+                    shutting_down = self._shutting_down
+                    if not duplicate and not ending and not shutting_down:
+                        self._calls[request_id] = cancel, session
+                        self._active_cancels[request_id] = cancel
             if shutting_down:
                 self.respond(request_id, framing.error_result("Computer use is shutting down."))
                 return
@@ -278,6 +284,8 @@ class Server:
         if ticket is not None and release is not None:
             release(ticket)
         self._calls.pop(request_id)
+        with self._admission_lock:
+            self._active_cancels.pop(request_id, None)
 
 
 def _wire_line(message):
@@ -309,31 +317,33 @@ def run_stdio():
     sys.stdout = sys.stderr
     server = Server(reader, writer, log=_log)
 
-    read_fd, write_fd = os.pipe()
-    os.set_blocking(write_fd, False)
+    signal_reader, signal_writer = socket.socketpair()
+    signal_writer.setblocking(False)
 
     def stop(_signum, _frame):
         try:
-            os.write(write_fd, b"x")
+            signal_writer.send(b"x")
         except (BlockingIOError, OSError):
             pass
 
     def stop_on_signal():
         try:
-            if os.read(read_fd, 1):
+            if signal_reader.recv(1):
                 server.shutdown()
                 os._exit(0)
         finally:
-            os.close(read_fd)
+            signal_reader.close()
 
     threading.Thread(target=stop_on_signal, daemon=True).start()
 
     import signal
 
+    previous_handlers = {}
     for name in ("SIGTERM", "SIGHUP", "SIGINT"):
         if hasattr(signal, name):
+            signum = getattr(signal, name)
             try:
-                signal.signal(getattr(signal, name), stop)
+                previous_handlers[signum] = signal.signal(signum, stop)
             except (OSError, ValueError):
                 pass
     try:
@@ -341,3 +351,7 @@ def run_stdio():
     except KeyboardInterrupt:
         server.shutdown()
         return 0
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
+        signal_writer.close()

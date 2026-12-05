@@ -29,6 +29,7 @@ def test_eof_retries_teardown_before_return(monkeypatch):
     server = Server(io.StringIO(), output, dispatcher_factory=RetryingDispatcher, log=logs.append)
     pending = threading.Event()
     server._calls[1] = (pending, "session")
+    server._active_cancels[1] = pending
 
     def wait_for_retry(seconds):
         assert server.dispatcher.owner_held
@@ -54,6 +55,13 @@ def test_signal_during_event_set_never_reenters_shutdown(monkeypatch):
     shutdown_started = threading.Event()
     shutdown_release = threading.Event()
     dispatcher_calls = []
+    sockets = []
+    create_socketpair = server_module.socket.socketpair
+
+    def socketpair():
+        pair = create_socketpair()
+        sockets.extend(pair)
+        return pair
 
     class Streams:
         def fileno(self):
@@ -64,6 +72,7 @@ def test_signal_during_event_set_never_reenters_shutdown(monkeypatch):
             pass
 
         def shutdown(self):
+            assert sockets[1].getblocking() is False
             dispatcher_calls.append("started")
             cancellation.set()
             shutdown_started.set()
@@ -91,6 +100,7 @@ def test_signal_during_event_set_never_reenters_shutdown(monkeypatch):
     monkeypatch.setattr(server_module.sys, "stdout", Streams())
     monkeypatch.setattr(server_module, "open", lambda *args, **kwargs: io.StringIO(), raising=False)
     monkeypatch.setattr(server_module, "Server", SignalServer)
+    monkeypatch.setattr(server_module.socket, "socketpair", socketpair)
     monkeypatch.setattr(signal, "signal", lambda name, handler: handlers.__setitem__(name, handler))
     monkeypatch.setattr(server_module.os, "_exit", record_exit)
 
@@ -131,3 +141,25 @@ def test_eof_waits_for_concurrent_signal_cleanup():
     assert not worker.is_alive()
     assert server.dispatcher.attempts == 1
     assert not server.dispatcher.owner_held
+
+
+def test_shutdown_cancels_and_stops_helper_while_stdout_lock_is_blocked():
+    server = Server(io.StringIO(), io.StringIO(), dispatcher_factory=RetryingDispatcher)
+    server.dispatcher.attempts = 1
+    pending = threading.Event()
+    server._calls[1] = (pending, "session")
+    server._active_cancels[1] = pending
+    finished = threading.Event()
+
+    def shutdown():
+        server.shutdown()
+        finished.set()
+
+    with server._calls_lock:
+        worker = threading.Thread(target=shutdown, daemon=True)
+        worker.start()
+        assert finished.wait(2)
+        assert pending.is_set()
+        assert not server.dispatcher.owner_held
+    worker.join(2)
+    assert not worker.is_alive()
