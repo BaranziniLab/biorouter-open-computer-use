@@ -97,16 +97,6 @@ def find_index(state_text, needle):
     return None, None
 
 
-def frame_center(line):
-    import re
-
-    match = re.search(r"Frame: \{x: (-?[\d.]+), y: (-?[\d.]+), width: ([\d.]+), height: ([\d.]+)\}", line or "")
-    if not match:
-        return None
-    x, y, w, h = (float(v) for v in match.groups())
-    return x + w / 2, y + h / 2
-
-
 def helper_processes():
     """Helper processes by executable, or by argv[0] when the helper runs under an emulator
     (there /proc/<pid>/exe names the emulator)."""
@@ -183,6 +173,8 @@ def inside(bundle, report_path):
             looked = client.call("get_app_state", {"app": APP})
             text = client.text(looked)
             check("get_app_state", not looked.get("isError") and "FixtureInput" in text, text[:300])
+            check("Linux app state withholds desktop pixels",
+                  all(b.get("type") != "image" for b in looked.get("content", [])))
             check("result is framed", text.startswith(f'[Content read from the app "{APP}"'))
             check("still one card", len(client.cards) == 1)
 
@@ -203,8 +195,9 @@ def inside(bundle, report_path):
             check("set_value", wait_for(lambda: state()["input"] == "hello", 5), client.text(result)[:200])
 
             text = client.text(client.call("get_app_state", {"app": APP}))
-            index, line = find_index(text, "FixtureInput")
-            client.call("click", {"app": APP, "element_index": index})
+            index, _ = find_index(text, "push button Focus input")
+            focused = client.call("click", {"app": APP, "element_index": index, "click_method": "accessibility"})
+            check("focus input through accessibility", not focused.get("isError"), client.text(focused)[:200])
             text = client.text(client.call("get_app_state", {"app": APP}))
             result = client.call("type_text", {"app": APP, "text": " world"})
             check("type_text goes to the focused field", wait_for(lambda: state()["input"] == "hello world", 5),
@@ -212,12 +205,12 @@ def inside(bundle, report_path):
 
             text = client.text(client.call("get_app_state", {"app": APP}))
             index, _ = find_index(text, "push button Apply fixture")
-            client.call("click", {"app": APP, "element_index": index})
+            client.call("click", {"app": APP, "element_index": index, "click_method": "accessibility"})
             check("click", wait_for(lambda: state()["applied"] == "hello world", 5), state()["applied"])
 
             text = client.text(client.call("get_app_state", {"app": APP}))
             index, _ = find_index(text, "check box Fixture option")
-            client.call("click", {"app": APP, "element_index": index})
+            client.call("click", {"app": APP, "element_index": index, "click_method": "accessibility"})
             check("checkbox", wait_for(lambda: state()["checked"] is True, 5))
 
             text = client.text(client.call("get_app_state", {"app": APP}))
@@ -239,19 +232,17 @@ def inside(bundle, report_path):
             check("press_key aimed at the password field is refused",
                   pressed.get("isError") and "password_field" in client.text(pressed), client.text(pressed)[:200])
             text = client.text(client.call("get_app_state", {"app": APP}))
-            index, _ = find_index(text, "password text FixtureSecret")
-            clicked = client.call("click", {"app": APP, "element_index": index})
+            index, _ = find_index(text, "push button Focus password")
+            clicked = client.call("click", {"app": APP, "element_index": index, "click_method": "accessibility"})
             text = client.text(client.call("get_app_state", {"app": APP}))
             focused_secret = "The focused UI element is password text FixtureSecret" in text
-            report["secret_focused_after_click"] = focused_secret
-            # Refused whether or not the click moved the keyboard: the text is aimed at the field the
-            # click aimed at, and never goes to whichever field still holds the keyboard.
+            check("fixture password field holds focus", not clicked.get("isError") and focused_secret)
             typed = client.call("type_text", {"app": APP, "text": "hunter2"})
-            check("type_text after clicking the password field is refused",
+            check("type_text with password focus is refused",
                   typed.get("isError") and "password_field" in client.text(typed), client.text(typed)[:200])
             text = client.text(client.call("get_app_state", {"app": APP}))
             pressed = client.call("press_key", {"app": APP, "key": "a"})
-            check("press_key after clicking the password field is refused",
+            check("press_key with password focus is refused",
                   pressed.get("isError") and "password_field" in client.text(pressed), client.text(pressed)[:200])
             time.sleep(0.5)
             check("secret_length stays 0", state()["secret_length"] == 0, state()["secret_length"])
@@ -259,8 +250,9 @@ def inside(bundle, report_path):
                   state()["input"] == "hello world", state()["input"])
             # Aimed at the ordinary field while another element holds the keyboard: it lands in that field.
             text = client.text(client.call("get_app_state", {"app": APP}))
-            index, _ = find_index(text, "text FixtureScroll")
-            client.call("click", {"app": APP, "element_index": index})
+            index, _ = find_index(text, "push button Focus scroll")
+            focused = client.call("click", {"app": APP, "element_index": index, "click_method": "accessibility"})
+            check("focus scroll through accessibility", not focused.get("isError"), client.text(focused)[:200])
             text = client.text(client.call("get_app_state", {"app": APP}))
             index, _ = find_index(text, "FixtureInput")
             typed = client.call("type_text", {"app": APP, "element_index": index, "text": "!"})
@@ -274,23 +266,19 @@ def inside(bundle, report_path):
             client.call("scroll", {"app": APP, "element_index": index, "direction": "down", "pages": 1})
             check("scroll", wait_for(lambda: state()["scroll"] > 0, 5), state()["scroll"])
 
-            text = client.text(client.call("get_app_state", {"app": APP}))
-            _, alpha = find_index(text, "table cell Alpha")
-            _, gamma = find_index(text, "table cell Gamma")
-            start, end = frame_center(alpha), frame_center(gamma)
-            if start and end:
-                dragged = client.call("drag", {"app": APP, "from_x": start[0], "from_y": start[1],
-                                               "to_x": end[0], "to_y": end[1]})
-                moved = wait_for(lambda: state()["order"] != ["Alpha", "Beta", "Gamma"], 5)
-                report["drag"] = {"answer_error": bool(dragged.get("isError")), "order": state()["order"],
-                                  "answer": client.text(dragged)[:200]}
-                check("drag was delivered", not dragged.get("isError"), report["drag"])
-                check("drag reordered the list", moved, report["drag"])
-            check("pointer released after drag", wait_for(lambda: not state()["pointer_pressed"], 3))
+            client.call("get_app_state", {"app": APP})
+            order = state()["order"]
+            dragged = client.call("drag", {"app": APP, "from_x": 1, "from_y": 1, "to_x": 20, "to_y": 20})
+            report["drag"] = {"answer_error": bool(dragged.get("isError")), "order": state()["order"],
+                              "answer": client.text(dragged)[:200]}
+            check("desktop-wide drag is refused",
+                  dragged.get("isError") and "receives desktop pointer input" in client.text(dragged), report["drag"])
+            check("refused drag did not reorder the list", state()["order"] == order, report["drag"])
+            check("pointer remained released", not state()["pointer_pressed"])
 
             captured = client.call("screen_capture", {"window_title": "Drop"})
             images = [b for b in captured.get("content", []) if b.get("type") == "image"]
-            check("window capture", not captured.get("isError") and images and len(images[0]["data"]) > 200,
+            check("composited window capture is refused", captured.get("isError") and not images,
                   client.text(captured)[:200])
             display = client.call("screen_capture", {"display": 0})
             check("display capture is refused", display.get("isError") and "Whole display" in client.text(display))
@@ -306,7 +294,7 @@ def inside(bundle, report_path):
             index, _ = find_index(text, "check box Fixture option")
             before = state()
             meta = {"biorouter-session-id": "chat-1", "progressToken": 1}
-            first = client.send("tools/call", {"name": "click", "arguments": {"app": APP, "element_index": index},
+            first = client.send("tools/call", {"name": "click", "arguments": {"app": APP, "element_index": index, "click_method": "accessibility"},
                                                "_meta": meta})
             second = client.send("tools/call", {"name": "set_value", "arguments": {
                 "app": APP, "element_index": find_index(text, "FixtureInput")[0], "value": "never"}, "_meta": meta})

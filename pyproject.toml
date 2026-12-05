@@ -1,6 +1,6 @@
 [project]
 name = "opencomputeruseagent"
-version = "0.1.3"
+version = "0.1.4"
 description = "A fallback for desktop control on computers and apps that Biorouter Copilot does not support, built on Open Computer Use."
 license = {text = "Apache-2.0"}
 readme = "README.md"

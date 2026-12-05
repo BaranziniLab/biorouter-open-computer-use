@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 
@@ -112,14 +113,56 @@ def test_a_foreign_pin_is_refused(tmp_path):
 
 
 def test_unsafe_manifest_paths_are_refused(tmp_path):
-    import json
-
     directory = write_payload(tmp_path)
     manifest = json.loads((directory / "manifest.json").read_text())
     manifest["files"].append({"path": "../../etc/passwd", "sha256": "0"})
     (directory / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(PayloadError, match="unsafe"):
         Payload("linux-x64", tmp_path).verify()
+
+
+@pytest.mark.parametrize("bad_path", [[], "C:outside", r"file\relative", "data:stream", "a/../b", "NUL", "a/ "])
+def test_malformed_manifest_paths_are_rejected_without_echo(tmp_path, bad_path):
+    directory = write_payload(tmp_path)
+    manifest = json.loads((directory / "manifest.json").read_text())
+    manifest["files"].append({"path": bad_path, "sha256": "0"})
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(PayloadError, match="unsafe or duplicate path"):
+        Payload("linux-x64", tmp_path).verify()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating symlinks requires Windows privileges")
+@pytest.mark.parametrize("entry", ["payload", "payload/darwin-arm64", "payload/darwin-arm64/" + __version__,
+                                   "manifest.json", "Contents"])
+def test_verify_refuses_symlinks_at_any_payload_level(tmp_path, entry):
+    directory = write_payload(tmp_path, target="darwin-arm64")
+    path = tmp_path / entry if entry.startswith("payload") else directory / entry
+    if entry == "Contents":
+        path = next(directory.glob("*.app")) / entry
+    moved = tmp_path / "outside"
+    is_dir = path.is_dir()
+    path.rename(moved)
+    path.symlink_to(moved, target_is_directory=is_dir)
+    with pytest.raises(PayloadError):
+        Payload("darwin-arm64", tmp_path).verify()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating symlinks requires Windows privileges")
+def test_cleanup_ignores_linked_parent_and_unrelated_version_names(tmp_path):
+    p = Payload("linux-x64", tmp_path)
+    p.directory.mkdir(parents=True)
+    unrelated = p.directory.parent / "local-data"
+    unrelated.mkdir()
+    outside = tmp_path / "outside"
+    (outside / "0.0.9").mkdir(parents=True)
+    (p.root / "payload/linux-arm64").symlink_to(outside, target_is_directory=True)
+    assert p.remove_stale() == []
+    assert unrelated.is_dir() and (outside / "0.0.9").is_dir()
+
+
+def test_payload_version_is_a_single_version_directory(tmp_path):
+    with pytest.raises(PayloadError, match="Invalid extension version"):
+        Payload("linux-x64", tmp_path, version="../0.0.9")
 
 
 def test_namespace_is_per_install_and_payload(tmp_path):

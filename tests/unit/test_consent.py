@@ -54,6 +54,15 @@ def test_one_card_then_no_more_for_the_chat():
     assert len(h.cards) == 1 and h.held
 
 
+def test_helper_cannot_start_with_a_revoked_grant():
+    h = Harness([accept(consent.LOOK_AND_ACT)])
+    h.grants.ensure("chat-1", ACT)
+    h.grants.end("chat-1")
+    with pytest.raises(Refusal):
+        h.grants.start_helper("chat-1", ACT, lambda: pytest.fail("helper started"))
+    assert not h.held
+
+
 def test_card_text_and_schema():
     h = Harness([accept(consent.LOOK_ONLY)])
     h.grants.ensure("chat-1", LOOK)
@@ -195,3 +204,96 @@ def test_concurrent_calls_in_one_chat_ask_once():
     for t in threads:
         t.join(5)
     assert results == [ACT, ACT, ACT] and len(h.cards) == 1
+
+
+def test_upgrade_answer_after_idle_expiry_is_refused():
+    h = Harness([accept(consent.LOOK_ONLY)])
+    h.grants.ensure("c", LOOK)
+
+    def late_answer(params, cancel):
+        h.clock.now += consent.IDLE_EXPIRY
+        return accept(consent.LOOK_AND_ACT)
+
+    h.grants.ask = late_answer
+    with pytest.raises(Refusal, match="cancelled"):
+        h.grants.ensure("c", ACT)
+    assert h.grants.level("c") == 0 and not h.held
+
+
+@pytest.mark.parametrize("response", [accept(consent.LOOK_AND_ACT), accept(consent.DENY), {"action": "cancel"}])
+def test_late_answer_cannot_displace_new_owner(response):
+    h = Harness()
+
+    def ask(params, cancel):
+        h.grants.end("old")
+        h.grants.ask = lambda params, cancel: accept(consent.LOOK_AND_ACT)
+        h.grants.ensure("new", LOOK)
+        return response
+
+    h.grants.ask = ask
+    with pytest.raises(Refusal, match="cancelled"):
+        h.grants.ensure("old", LOOK)
+    assert h.grants.owner == "new" and h.held
+    assert h.grants.level("new") == ACT
+
+
+def test_end_all_invalidates_pending_answer():
+    h = Harness()
+
+    def ask(params, cancel):
+        h.grants.end_all()
+        return accept(consent.LOOK_AND_ACT)
+
+    h.grants.ask = ask
+    with pytest.raises(Refusal, match="cancelled"):
+        h.grants.ensure("c", LOOK)
+    assert h.grants.owner is None and not h.held
+
+
+def test_cancel_event_after_answer_invalidates_reservation():
+    h = Harness()
+    cancelled = threading.Event()
+
+    def ask(params, cancel):
+        cancelled.set()
+        return accept(consent.LOOK_AND_ACT)
+
+    h.grants.ask = ask
+    with pytest.raises(Refusal, match="cancelled"):
+        h.grants.ensure("c", LOOK, cancelled)
+    assert h.grants.owner is None and not h.held
+
+
+def test_desktop_lock_is_held_during_reentrant_teardown():
+    h = Harness([accept(consent.LOOK_AND_ACT)])
+    h.grants.ensure("c", LOOK)
+
+    def end_owner(session):
+        assert h.held and h.grants.owner == "c"
+        with pytest.raises(Refusal):
+            h.grants.ensure("other", LOOK)
+
+    h.grants.on_owner_end = end_owner
+    h.grants.end("c")
+    assert not h.held and h.grants.owner is None
+
+
+def test_teardown_failure_keeps_the_desktop_locked_until_cleanup_can_finish():
+    h = Harness([accept(consent.LOOK_AND_ACT)])
+    h.grants.ensure("c", LOOK)
+
+    def fail_cleanup(session):
+        raise RuntimeError("group still active")
+
+    h.grants.on_owner_end = fail_cleanup
+    with pytest.raises(RuntimeError, match="group still active"):
+        h.grants.end("c")
+    assert h.held and h.grants.owner == "c"
+    assert h.grants.level("c") == 0
+    for session in ("c", "other"):
+        with pytest.raises(Refusal, match="working for another chat"):
+            h.grants.ensure(session, LOOK)
+
+    h.grants.on_owner_end = lambda session: None
+    h.grants.end("c")
+    assert not h.held and h.grants.owner is None

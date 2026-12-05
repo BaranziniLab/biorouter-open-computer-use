@@ -8,22 +8,28 @@ import sys
 import threading
 import time
 
-from . import APP_NAME, PATCH_REVISION, UPSTREAM_VERSION, __version__, consent, framing, guard, host, procs, schema, tools
+from . import APP_NAME, DISPLAY_NAME, PATCH_REVISION, UPSTREAM_VERSION, __version__, consent, framing, guard, host, procs, schema, tools
 from .desktop_lock import DesktopLock
 from .helper import CALL_TIMEOUT, Cancelled, Helper, HelperError, run_cli
 from .payload import (INSTALL_ROOT, UNSUPPORTED, Payload, PayloadError, describe_platform, is_serve_daemon,
-                      missing_session_variables, target as detect_target)
+                      executable_for, missing_session_variables, plain_path, target as detect_target)
 
 NEEDS_OBSERVATION = ("click", "perform_secondary_action", "scroll", "drag", "type_text", "press_key", "set_value")
 KEYBOARD = ("type_text", "press_key")
-STALE_REFUSAL = ("Run get_app_state for {app} in this chat first. An action needs a fresh look at the app, "
+STALE_REFUSAL = ("Run get_app_state for the app in this chat first. An action needs a fresh look at the app, "
                  "and a failed or uncertain action counts as a change.")
 OVERLAP_REFUSAL = ("Another action in this chat was still running, so this one did nothing. Open Computer Use "
-                   "Agent runs one action at a time: send the next action after the last one's result, which "
+                   "for Biorouter runs one action at a time: send the next action after the last one's result, which "
                    "shows the app as it is now.")
-CANCELLED_CALL = ("The call was cancelled, so Open Computer Use Agent stopped and ended this chat's access. Its "
+CANCELLED_CALL = ("The call was cancelled, so Open Computer Use for Biorouter stopped and ended this chat's access. Its "
                   "outcome is uncertain: the next call asks the person again, then run get_app_state before "
                   "trying anything again.")
+CAPTURE_REFUSAL = ("The window could not be verified, so its image was withheld. Run screen_capture with "
+                   "list_only to check the window.")
+STATE_IDENTITY_REFUSAL = "The app owner could not be verified, so its state was withheld. Run get_app_state again."
+LINUX_POINTER_REFUSAL = ("Linux cannot verify which window receives desktop pointer input. Drag and pointer "
+                         "clicks are refused. Use an element_index with click_method set to accessibility.")
+HELPER_REFUSAL = "The helper could not complete the request. Run setup_status to check readiness."
 
 
 class Ticket:
@@ -38,8 +44,8 @@ DETECT = object()
 
 
 class Observation:
-    def __init__(self, facts, title):
-        self.facts, self.title = facts, title
+    def __init__(self, facts, title, executable):
+        self.facts, self.title, self.executable = facts, title, executable
 
 
 class Dispatcher:
@@ -76,8 +82,8 @@ class Dispatcher:
             if stale and self.target.startswith("darwin-"):
                 end_app_agents([d for d in stale])
             self.payload.remove_stale()
-        except OSError as error:
-            self.log(f"cleanup failed: {error}")
+        except OSError:
+            self.log("cleanup failed")
         threading.Thread(target=self._reaper, daemon=True).start()
 
     def _reaper(self):
@@ -90,7 +96,8 @@ class Dispatcher:
         self._stop_helper()
         if self.payload and self.target.startswith("darwin-"):
             # The app agent is not our child: end it unless another wrapper of this install uses it.
-            if not other_proxies_running(self.payload):
+            if (plain_path(self.payload.root, ("payload", self.target, self.payload.version), directory=True)
+                    and not other_proxies_running(self.payload)):
                 end_app_agents([self.payload.directory])
 
     def _owner_ended(self, session):
@@ -98,9 +105,9 @@ class Dispatcher:
         self._stop_helper()
 
     def _stop_helper(self):
-        helper, self.helper, self.helper_owner = self.helper, None, None
-        if helper is not None:
-            helper.stop()
+        if self.helper is not None:
+            self.helper.stop()
+            self.helper, self.helper_owner = None, None
 
     def _helper_for(self, session):
         """The helper for this chat. A chat taking over the desktop gets a fresh helper, so
@@ -111,8 +118,11 @@ class Dispatcher:
         if self.helper is None:
             # A new helper knows no app state, so nothing observed before it counts.
             self.observed = {}
-            self.helper = self.helper_factory(self.payload, environ=self.environ, log=self.log).start()
+            helper = self.helper_factory(self.payload, environ=self.environ, log=self.log)
+            # Retain the handle if startup and its cleanup both fail.
+            self.helper = helper
             self.helper_owner = session
+            self.helper = helper.start()
         return self.helper
 
     # -- one call ---------------------------------------------------------
@@ -121,9 +131,8 @@ class Dispatcher:
         from its reader). An action while another action of the same chat is still in flight
         is refused: Biorouter runs a batch of tool calls at once, so without this rule a batch
         of actions would run in whatever order its threads won the helper, each planned on a
-        state the one before it changed. It also bounds what can still happen after Stop,
-        which Biorouter 1.94.6 does not tell an extension about: at most the one running action
-        finishes, never a queue of them."""
+        state the one before it changed. If a Stop notification arrives, cancellation ends the
+        chat's access. If none arrives, at most the one running action can finish."""
         if tools.kind_of(name) != tools.ACT or not session:
             return Ticket()
         with self._acting_lock:
@@ -145,12 +154,13 @@ class Dispatcher:
             ticket.session = None
 
     def call(self, name, arguments, session, cancel=None, ticket=None):
-        if ticket is None:
+        owns_ticket = ticket is None
+        if owns_ticket:
             ticket = self.admit(name, session)
         try:
             if ticket.refused:
                 return framing.error_result(OVERLAP_REFUSAL)
-            return self._call(name, arguments if arguments is not None else {}, session, cancel)
+            return self._call(name, arguments, session, cancel)
         except consent.Refusal as refusal:
             return framing.error_result(str(refusal))
         except (PayloadError, HelperError) as error:
@@ -162,18 +172,19 @@ class Dispatcher:
                 self.grants.end(session)
             return framing.error_result(CANCELLED_CALL)
         finally:
-            self.release(ticket)
+            if owns_ticket:
+                self.release(ticket)
 
     def _call(self, name, arguments, session, cancel):
         kind = tools.kind_of(name)
         if kind is None:
-            return framing.error_result(f"Unknown tool: {name}")
+            return framing.error_result("Unknown tool")
         if not isinstance(arguments, dict):
             return framing.error_result("arguments must be an object")
-        if name == "setup_status":
-            return self.setup_status_result()
-        if name == "open_permission_setup":
-            return self.open_permission_setup()
+        if kind == tools.SETUP:
+            if arguments:
+                return framing.error_result("This tool takes no arguments.")
+            return self.setup_status_result() if name == "setup_status" else self.open_permission_setup()
         contract = tools.load_contract()
         problems = schema.errors(arguments, contract[name])
         if problems:
@@ -184,7 +195,7 @@ class Dispatcher:
             return framing.error_result(consent.SERVE_REFUSAL)
         missing = missing_session_variables(self.target, self.environ)
         if missing:
-            return framing.error_result("Open Computer Use Agent needs a signed-in desktop session, and "
+            return framing.error_result("Open Computer Use for Biorouter needs a signed-in desktop session, and "
                                         f"{', '.join(missing)} is not set. Run setup_status for details.")
         refusal = self._refuse_arguments(name, arguments)
         if refusal:
@@ -196,22 +207,20 @@ class Dispatcher:
         needed = consent.ACT if kind == tools.ACT else consent.LOOK
         self.grants.ensure(session, needed, cancel)
         with self.helper_lock:
-            if self.grants.level(session) < needed:
-                raise consent.Refusal(consent.LOOK_ONLY_REFUSAL if needed == consent.ACT else consent.DECLINED_REFUSAL)
             try:
                 if cancel is not None and cancel.is_set():
                     raise Cancelled()  # cancelled while it waited: never start it
-                helper = self._helper_for(session)
+                helper = self.grants.start_helper(session, needed, lambda: self._helper_for(session))
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
                 if name in NEEDS_OBSERVATION:
                     refusal = self._refuse_target(name, app, session)
                     if refusal:
                         return framing.error_result(refusal)
-                if name in KEYBOARD and guard.secure_input_enabled():
+                if name in KEYBOARD and self.target.startswith("darwin-") and guard.secure_input_enabled():
                     return framing.error_result(guard.SECURE_INPUT_REFUSAL)
                 if name == "screen_capture" and not arguments.get("list_only"):
-                    refusal = self._refuse_capture(helper, arguments, cancel)
-                    if refusal:
-                        return framing.error_result(refusal)
+                    return self._capture(helper, arguments, cancel)
                 result = helper.call_tool(name, arguments, timeout=CALL_TIMEOUT, cancel=cancel)
             except Cancelled:
                 # Ended while the helper lock is still held, so no call queued behind this one
@@ -225,106 +234,176 @@ class Dispatcher:
             return self._after(name, arguments, session, result)
 
     def _refuse_arguments(self, name, arguments):
-        if name == "type_text":
-            return guard.secret_refusal(arguments.get("text", ""))
-        if name == "set_value":
-            return guard.secret_refusal(arguments.get("value", ""))
+        for value in arguments.values():
+            if isinstance(value, str):
+                refusal = guard.secret_refusal(value)
+                if refusal:
+                    return refusal
+        for key in ("app", "window_title", "key"):
+            if key in arguments and not arguments[key].strip():
+                return f"{key} must not be blank."
         if name == "press_key" and guard.is_clipboard_chord(arguments.get("key", "")):
             return guard.CLIPBOARD_REFUSAL
-        if name == "screen_capture" and not arguments.get("window_title") and not arguments.get("list_only"):
-            return guard.DISPLAY_CAPTURE_REFUSAL
-        if name == "screen_capture" and "display" in arguments and not arguments.get("list_only"):
-            return guard.DISPLAY_CAPTURE_REFUSAL
+        if self.target.startswith("linux-"):
+            # Linux auto clicks can fall back to a desktop-wide mouse event. Accessibility
+            # clicks either invoke the selected element's action or fail. Scroll uses AT-SPI
+            # text scrolling or page keys after checking focus on the selected element.
+            if name == "drag" or (name == "click" and (
+                    arguments.get("click_method") != "accessibility" or not arguments.get("element_index", "").strip()
+                    or "x" in arguments or "y" in arguments or arguments.get("mouse_button", "left") != "left")):
+                return LINUX_POINTER_REFUSAL
+        if name == "screen_capture" and not arguments.get("list_only"):
+            if not arguments.get("window_title") or "display" in arguments:
+                return guard.DISPLAY_CAPTURE_REFUSAL
+            if not self.target.startswith("darwin-"):
+                return ("Window images from screen_capture are unavailable on Windows and Linux because "
+                        "they can include other apps. Use list_only for window names.")
         return None
 
     def _refuse_target(self, name, app, session):
         observation = self.observed.get(session, {}).get(app)
         if observation is None:
-            return STALE_REFUSAL.format(app=json.dumps(app))
-        refusal = self._refuse_facts(observation.facts, observation.title)
-        if refusal:
-            return refusal
-        if name in guard.KEYBOARD_LIKE and guard.is_terminal(observation.facts):
+            return STALE_REFUSAL
+        executable = None
+        if self.target.startswith("darwin-"):
+            executable = host.macos_executable(observation.facts.pid)
+            if executable is None or executable != observation.executable:
+                self._forget(session, app)
+                return STALE_REFUSAL
+        return self._refuse_facts(observation.facts, executable=executable, action=name, title=observation.title)
+
+    def _refuse_facts(self, facts, *, executable=None, action=None, title=None):
+        identity = self.identity.get()
+        candidates = [facts]
+        if executable is not None:
+            if identity.owns_path(executable):
+                return guard.OWN_REFUSAL
+            names, bundle_id = host.macos_executable_names(executable)
+            candidates.extend(guard.Facts(name, bundle_id, facts.pid) for name in names)
+        if any(identity.owns(candidate) for candidate in candidates):
+            return guard.OWN_REFUSAL
+        if any(guard.is_security_prompt(candidate) for candidate in candidates):
+            return guard.SECURITY_PROMPT_REFUSAL
+        if action in guard.KEYBOARD_LIKE and any(guard.is_terminal(candidate) for candidate in candidates):
             return guard.TERMINAL_REFUSAL
-        if guard.is_privacy_settings(observation.facts, observation.title):
+        if action and any(guard.is_privacy_settings(candidate, title) for candidate in candidates):
             return guard.PRIVACY_SETTINGS_REFUSAL
         return None
 
-    def _refuse_facts(self, facts, title=None):
-        if self.identity.get().owns(facts):
-            return guard.OWN_REFUSAL
-        if guard.is_security_prompt(facts):
-            return guard.SECURITY_PROMPT_REFUSAL
-        return None
-
-    def _refuse_capture(self, helper, arguments, cancel):
+    def _capture(self, helper, arguments, cancel):
         probe = helper.call_tool("screen_capture", {"window_title": arguments["window_title"], "list_only": True},
                                  timeout=CALL_TIMEOUT, cancel=cancel)
-        if probe.get("isError"):
-            return framing.text_of(probe) or "The window could not be found."
-        try:
-            target = json.loads(framing.text_of(probe)).get("target") or {}
-        except ValueError:
-            return "The window could not be identified, so it was not captured."
-        facts = guard.Facts(str(target.get("app") or ""), None, int(target.get("pid") or 0))
-        return self._refuse_facts(facts, target.get("title"))
+        target = capture_metadata(probe).get("target")
+        facts = window_facts(target)
+        if facts is None or type(target.get("id")) is not int or target["id"] <= 0:
+            return framing.error_result(CAPTURE_REFUSAL)
+        executable = host.macos_executable(facts.pid)
+        refusal = self._refuse_facts(facts, executable=executable)
+        if refusal:
+            return framing.error_result(refusal)
+        if executable is None:
+            return framing.error_result(CAPTURE_REFUSAL)
+        result = helper.call_tool("screen_capture", arguments, timeout=CALL_TIMEOUT, cancel=cancel)
+        metadata = capture_metadata(result)
+        actual = metadata.get("target")
+        if window_facts(actual) != facts or actual.get("id") != target["id"]:
+            return framing.error_result(CAPTURE_REFUSAL)
+        actual_executable = host.macos_executable(facts.pid)
+        if actual_executable != executable:
+            return framing.error_result(CAPTURE_REFUSAL)
+        refusal = self._refuse_facts(facts, executable=actual_executable)
+        if refusal:
+            return framing.error_result(refusal)
+        content = [block for block in result.get("content") or []
+                   if isinstance(block, dict) and block.get("type") == "image"]
+        return framing.frame_result(capture_result(metadata, content))
 
     def _forget(self, session, app):
         self.observed.get(session, {}).pop(app, None)
 
     def _after(self, name, arguments, session, result):
         app = arguments.get("app")
-        text = framing.text_of(result)
+        if result.get("isError"):
+            self._forget(session, app)
+            if name in NEEDS_OBSERVATION:
+                if "password_field:" in framing.text_of(result):
+                    return framing.error_result("password_field: Ask the person to enter their password.")
+                return framing.error_result("The helper could not complete the action. Run get_app_state before retrying.")
+            return framing.error_result(HELPER_REFUSAL)
         if name == "list_apps":
             return framing.frame_result(self._filter_list(result))
         if name == "screen_capture":
-            if arguments.get("list_only"):
-                return framing.frame_result(self._filter_topology(result))
-            return framing.frame_result(result, None)
-        facts, title = guard.facts_from_state(text)
-        if facts is not None:
-            refusal = self._refuse_facts(facts, title)
-            if refusal:
+            return framing.frame_result(self._filter_topology(result, arguments), allow_images=False)
+        state_text = framing.text_of(result)
+        facts, title = guard.facts_from_state(state_text)
+        if facts is None or facts.pid <= 0:
+            self._forget(session, app)
+            if name in NEEDS_OBSERVATION and state_text.strip() == "ok":
+                return framing.text_result("The action completed. Run get_app_state again before the next action.")
+            return framing.error_result("The helper did not identify the app. Run get_app_state again.")
+        executable = None
+        if self.target.startswith("darwin-"):
+            executable = host.macos_executable(facts.pid)
+            prior = self.observed.get(session, {}).get(app)
+            if executable is None or (name in NEEDS_OBSERVATION and (
+                    prior is None or facts.pid != prior.facts.pid or executable != prior.executable)):
                 self._forget(session, app)
-                return framing.error_result(refusal)
-        if result.get("isError") or facts is None:
-            # A failed or unreadable action is a change of unknown extent: look again first.
-            if name != "get_app_state" or result.get("isError"):
-                self._forget(session, app)
-            return framing.frame_result(result, facts.name if facts else app)
-        self.observed.setdefault(session, {})[app] = Observation(facts, title)
-        return framing.frame_result(result, facts.name)
+                return framing.error_result(STATE_IDENTITY_REFUSAL)
+        refusal = self._refuse_facts(facts, executable=executable)
+        if refusal:
+            self._forget(session, app)
+            return framing.error_result(refusal)
+        self.observed.setdefault(session, {})[app] = Observation(facts, title, executable)
+        # The Linux helper crops the root window, so a screenshot can contain other apps.
+        return framing.frame_result(result, facts.name, allow_images=not self.target.startswith("linux-"))
 
     def _filter_list(self, result):
         identity = self.identity.get()
-        content = []
-        for block in result.get("content") or []:
-            if isinstance(block, dict) and block.get("type") == "text":
-                kept = []
-                for line in str(block.get("text", "")).splitlines():
-                    facts = guard.facts_from_list_line(line)
-                    if facts is not None and (identity.owns(facts) or guard.is_security_prompt(facts)):
-                        continue
-                    kept.append(line)
-                content.append({"type": "text", "text": "\n".join(kept)})
-        return {"content": content, "isError": bool(result.get("isError"))}
+        blocks = framing.text_blocks(result)
+        if framing.has_split_secret(blocks):
+            return framing.text_result("No apps available to list.")
+        listing = "\n".join(blocks)
+        redacted = guard.redact_secrets(listing).splitlines()
+        original = listing.splitlines()
+        # A multiline redaction changes row boundaries. The remaining lines cannot be
+        # paired with the original identities, so withhold this listing.
+        if len(redacted) != len(original):
+            return framing.text_result("No apps available to list.")
+        kept = []
+        for line, safe_line in zip(original, redacted):
+            facts = guard.facts_from_list_line(line)
+            if facts is not None and not (identity.owns(facts) or guard.is_security_prompt(facts)):
+                kept.append(safe_line)
+        return framing.text_result("\n".join(kept) if kept else "No apps available to list.")
 
-    def _filter_topology(self, result):
+    def _filter_topology(self, result, arguments):
         identity = self.identity.get()
-        text = framing.text_of(result)
-        try:
-            data = json.loads(text)
-        except ValueError:
-            return result
+        data = capture_metadata(result)
+        if not isinstance(data.get("windows"), list):
+            return framing.error_result(CAPTURE_REFUSAL)
+
+        executables = {}
+
         def allowed(window):
-            facts = guard.Facts(str(window.get("app") or ""), None, int(window.get("pid") or 0))
+            facts = window_facts(window)
+            if facts is None:
+                return False
+            if self.target.startswith("darwin-"):
+                if facts.pid not in executables:
+                    executables[facts.pid] = host.macos_executable(facts.pid)
+                executable = executables[facts.pid]
+                return executable is not None and not self._refuse_facts(facts, executable=executable)
             return not (identity.owns(facts) or guard.is_security_prompt(facts))
-        for key in ("windows",):
-            if isinstance(data.get(key), list):
-                data[key] = [w for w in data[key] if isinstance(w, dict) and allowed(w)]
-        if isinstance(data.get("target"), dict) and "pid" in data["target"] and not allowed(data["target"]):
-            data.pop("target")
-        return {"content": [{"type": "text", "text": json.dumps(data)}], "isError": bool(result.get("isError"))}
+
+        data["windows"] = [w for w in data["windows"] if allowed(w)]
+        target = data.pop("target", None)
+        if isinstance(target, dict):
+            if arguments.get("window_title") or "pid" in target:
+                if allowed(target):
+                    data["target"] = target
+            elif type(target.get("index")) is int:
+                data["target"] = target
+        return capture_result(data)
 
     # -- setup tools ------------------------------------------------------
     def setup_status_result(self):
@@ -332,16 +411,16 @@ class Dispatcher:
         comes back as a JSON error result naming it, never as an empty or plain text answer."""
         try:
             return framing.text_result(json.dumps(self.setup_status(), indent=2, default=str))
-        except Exception as error:  # noqa: BLE001 - a bug in a check must still answer in JSON
-            self.log(f"setup_status failed: {error!r}")
+        except Exception:  # a bug in a check must still answer in JSON
+            self.log("setup_status failed")
             report = self._status_head()
-            report.update(supported=False, ready=False, error=f"{type(error).__name__}: {error}",
-                          message=f"Open Computer Use Agent could not check this computer: {error}")
+            report.update(supported=False, ready=False, error="Setup check failed.",
+                          message=f"{DISPLAY_NAME} could not check this computer.")
             return framing.error_result(json.dumps(report, indent=2, default=str))
 
     def _status_head(self):
         return {
-            "extension": {"name": "Open Computer Use Agent", "version": __version__,
+            "extension": {"name": DISPLAY_NAME, "version": __version__,
                           "engine": f"Open Computer Use {UPSTREAM_VERSION}", "patch_revision": PATCH_REVISION},
             "computer": describe_platform(),
             "target": self.target,
@@ -360,11 +439,11 @@ class Dispatcher:
             return report
         try:
             self.payload.verify()
-            report["helper"] = {"verified": True, "path": str(self.payload.executable)}
+            report["helper"] = {"verified": True}
         except (PayloadError, OSError) as error:
             report["supported"] = False
             report["helper"] = {"verified": False}
-            report["message"] = str(error)
+            report["message"] = str(error) if isinstance(error, PayloadError) else "The helper files could not be read."
             return report
         question = self.question_refusal()
         if question:
@@ -374,18 +453,10 @@ class Dispatcher:
             if report["linux"]["missing_session_variables"] or report["linux"]["missing_packages"]:
                 report["supported"] = False
         try:
-            code, out, err = run_cli(self.payload, self.environ, ["doctor", "--json"], timeout=30)
-            try:
-                doctor = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
-            except ValueError:
-                doctor = {"raw": out.strip()[:500]}
-            if not isinstance(doctor, dict):
-                doctor = {"raw": out.strip()[:500]}
-            if err.strip():
-                doctor["stderr"] = err.strip()[:500]
-            doctor["exit_code"] = code
-        except (PayloadError, OSError, subprocess.SubprocessError) as error:
-            doctor = {"error": str(error)}
+            code, out, _ = run_cli(self.payload, self.environ, ["doctor", "--json"], timeout=30)
+            doctor = doctor_report(code, out, self.target)
+        except (PayloadError, OSError, subprocess.SubprocessError):
+            doctor = {"message": "The helper readiness check could not run."}
         report["doctor"] = doctor
         if self.target.startswith("darwin-"):
             report["macos"] = {
@@ -401,23 +472,22 @@ class Dispatcher:
         return report
 
     def open_permission_setup(self):
+        if is_serve_daemon(self.environ):
+            return framing.error_result(consent.SERVE_REFUSAL)
         if not self.target or not self.target.startswith("darwin-"):
             return framing.error_result("open_permission_setup is for macOS. On Windows and Linux the helper "
                                         "needs no permission grant; run setup_status instead.")
         try:
-            code, out, err = run_cli(self.payload, self.environ, ["doctor"], timeout=20)
+            code, out, _ = run_cli(self.payload, self.environ, ["doctor"], timeout=20)
         except subprocess.TimeoutExpired:
-            return framing.text_result(f"The {APP_NAME} permission window is open. Grant Accessibility and "
-                                       f"Screen Recording to \"{APP_NAME}\" there, then run setup_status.")
-        except (PayloadError, OSError, subprocess.SubprocessError) as error:
-            return framing.error_result(str(error))
+            return framing.error_result(f"The permission check timed out. Open Privacy & Security in System "
+                                        f"Settings to check the grants for \"{APP_NAME}\".")
+        except (PayloadError, OSError, subprocess.SubprocessError):
+            return framing.error_result("The permission check could not run. Run setup_status for details.")
         granted = permission_states(out)
-        if granted is None:
-            # the helper printed no permission line: report the failure, never its raw output
-            if code != 0:
-                return framing.error_result(f"The {APP_NAME} permission check did not answer (exit {code}). "
-                                            "Run setup_status for details.")
-            granted = {}
+        if code != 0 or granted is None:
+            return framing.error_result(f"The {APP_NAME} permission check did not answer (exit {code}). "
+                                        "Run setup_status for details.")
         if granted and all(granted.values()):
             return framing.text_result(f"Accessibility and Screen Recording are already granted to \"{APP_NAME}\", "
                                        "so no window was opened. Run setup_status to confirm.")
@@ -429,6 +499,69 @@ class Dispatcher:
 
 PERMISSION_LINE = re.compile(r"^Permissions: accessibility=(granted|missing), screenRecording=(granted|missing)\s*$",
                              re.MULTILINE)
+
+
+def capture_metadata(result):
+    if not result.get("isError"):
+        try:
+            data = json.loads(framing.text_of(result))
+            if isinstance(data, dict):
+                return data
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
+def capture_result(metadata, images=()):
+    """Filter decoded metadata strings before serializing them into the tool result."""
+    def redact(value):
+        if isinstance(value, str):
+            return guard.redact_secrets(value)
+        if isinstance(value, dict):
+            return {guard.redact_secrets(key): redact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        return value
+
+    try:
+        body = json.dumps(redact(metadata))
+    except RecursionError:
+        return framing.error_result(CAPTURE_REFUSAL)
+    return {"content": [{"type": "text", "text": body}, *images]}
+
+
+def window_facts(window):
+    if not isinstance(window, dict):
+        return None
+    app, pid = window.get("app"), window.get("pid")
+    if isinstance(app, str) and app.strip() and type(pid) is int and pid > 0:
+        return guard.Facts(app, None, pid)
+    return None
+
+
+def doctor_report(code, out, target):
+    report = {"exit_code": code}
+    try:
+        data = json.loads(out.strip().splitlines()[-1])
+    except (IndexError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return dict(report, message="The helper did not return a readiness report.")
+    permission_message = (f"Check Accessibility and Screen Recording for \"{APP_NAME}\"."
+                          if target.startswith("darwin-") else "Check desktop accessibility.")
+    messages = {"ready": "The helper reports a ready desktop.", "os_permission_required": permission_message,
+                "desktop_unavailable": "Run Biorouter in the signed-in desktop session.",
+                "missing_dependency": "Check the listed desktop dependencies.",
+                "unsupported_environment": "The helper does not support this desktop session."}
+    state = data.get("state")
+    if isinstance(state, str) and state in messages and (code == 0 or state != "ready"):
+        report.update(state=state, message=messages[state])
+    else:
+        report["message"] = "The helper could not confirm desktop readiness."
+    for key in ("accessibility", "screen_recording", "desktop_available", "capture_available"):
+        if type(data.get(key)) is bool:
+            report[key] = data[key]
+    return report
 
 
 def permission_states(out):
@@ -458,7 +591,8 @@ LINUX_PROBE = (
 def linux_checks(target_name, environ):
     from .payload import helper_environment
 
-    result = {"session_type": environ.get("XDG_SESSION_TYPE", ""),
+    session_type = environ.get("XDG_SESSION_TYPE", "").lower()
+    result = {"session_type": session_type if session_type in ("x11", "wayland", "tty") else "",
               "missing_session_variables": missing_session_variables(target_name, environ),
               "missing_packages": []}
     if not os.path.exists("/usr/bin/python3"):
@@ -475,11 +609,11 @@ def linux_checks(target_name, environ):
                 labels = {"Atspi": "AT-SPI typelib (gir1.2-atspi-2.0 or at-spi2-core)",
                           "Gtk": "GTK 3 typelib (gir1.2-gtk-3.0 or gtk3)", "Gdk": "GDK 3 typelib (gir1.2-gtk-3.0 or gtk3)"}
                 result["missing_packages"] = [labels[n] for n in names if n in labels]
-        except (OSError, subprocess.SubprocessError) as error:
-            result["missing_packages"] = [f"could not run /usr/bin/python3: {error}"]
+        except (OSError, subprocess.SubprocessError):
+            result["missing_packages"] = ["could not run /usr/bin/python3"]
     if result["session_type"].lower() == "wayland":
-        result["note"] = ("This is a Wayland session: pointer input and capture are not supported. Use an X11 "
-                          "session for clicks by position, drags and window capture.")
+        result["note"] = ("This is a Wayland session. The Linux wrapper allows accessibility clicks only and "
+                          "withholds window images on both X11 and Wayland.")
     if result["missing_packages"]:
         result["install"] = {
             "apt": "sudo apt install python3 python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 at-spi2-core",
@@ -491,9 +625,9 @@ def linux_checks(target_name, environ):
 
 
 def _agent_paths(directories):
-    from . import APP_NAME as name
-
-    return [os.path.realpath(os.path.join(str(d), f"{name}.app", "Contents", "MacOS", "ocu")) for d in directories]
+    parts = tuple(executable_for("darwin-arm64").split("/"))
+    paths = [plain_path(directory, parts) for directory in directories]
+    return [os.path.realpath(path) for path in paths if path is not None]
 
 
 def _real_exe(row):

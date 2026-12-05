@@ -93,6 +93,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26.8"
@@ -145,6 +148,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: payload-*
@@ -225,6 +231,9 @@ jobs:
       BIOROUTER_VERSION: ${{ inputs.biorouter_version || vars.BIOROUTER_VERSION || 'latest' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: brxt
@@ -241,13 +250,20 @@ jobs:
           else
             tag="v${BIOROUTER_VERSION#v}"
           fi
-          echo "Biorouter release: $tag"
+          asset="biorouter-cli_${tag#v}_amd64.deb"
+          digest=$(gh release view "$tag" --repo BaranziniLab/biorouter --json assets |
+            jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest | select(test("^sha256:[a-f0-9]{64}$"))')
+          echo "Biorouter release: $tag ($digest)"
+          package_dir=$(mktemp -d)
           gh release download "$tag" --repo BaranziniLab/biorouter \
-            --pattern "biorouter-cli_*_amd64.deb" --dir /tmp/biorouter
+            --pattern "$asset" --dir "$package_dir"
+          printf '%s  %s\n' "${digest#sha256:}" "$package_dir/$asset" | sha256sum --check
           sudo apt-get update
-          sudo apt-get install -y /tmp/biorouter/*.deb python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 at-spi2-core xvfb xauth dbus-x11 openbox
+          sudo apt-get install -y "$package_dir/$asset" python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 at-spi2-core xvfb xauth dbus-x11 openbox
       - name: Install and drive the bundle through Biorouter (L6)
         run: |
+          echo "Compatibility candidate: $(git rev-parse HEAD)"
+          sha256sum dist/opencomputeruseagent.brxt
           cat > /tmp/l6.sh <<'SH'
           set -e
           export XDG_RUNTIME_DIR=$(mktemp -d) XDG_SESSION_TYPE=x11
@@ -255,7 +271,9 @@ jobs:
           openbox --sm-disable & 
           mkdir -p /tmp/fixture && /usr/bin/python3 fixtures/fixture_gtk.py /tmp/fixture &
           for i in $(seq 1 100); do [ -f /tmp/fixture/ready ] && break; sleep 0.2; done
-          python3 tests/test_biorouter_install.py --bin /usr/bin --root "$(mktemp -d)" --answer allow --app desktop-fixture
+          fixture_root=$(mktemp -d)
+          echo "Isolated fixture profile: $fixture_root (HOME and BIOROUTER_PATH_ROOT)"
+          python3 tests/test_biorouter_install.py --bin /usr/bin --root "$fixture_root" --answer allow --app desktop-fixture
           SH
           xvfb-run -a dbus-run-session -- bash /tmp/l6.sh
 

@@ -147,7 +147,8 @@ def main():
         client.call("scroll", {"app": APP, "element_index": find_index(text, "FixtureScroll"), "direction": "down"})
         check("scroll", wait_for(lambda: state()["scroll"] > 0, 5), state()["scroll"])
         captured = client.call("screen_capture", {"window_title": "Desktop Fixture Drop"})
-        check("window capture", any(b.get("type") == "image" for b in captured.get("content", [])),
+        check("composited window capture is refused",
+              captured.get("isError") and all(b.get("type") != "image" for b in captured.get("content", [])),
               client.text(captured)[:200])
         check("display capture refused", "Whole display" in client.text(client.call("screen_capture", {"display": 0})))
         check("paste chord refused",

@@ -1,8 +1,9 @@
+import json
 import os
 
 import pytest
 
-from opencomputeruseagent import guard, procs
+from opencomputeruseagent import framing, guard, procs
 from opencomputeruseagent.guard import Facts, Identity
 
 
@@ -99,6 +100,25 @@ def test_secrets_are_refused(text, kind):
 def test_ordinary_text_is_not_a_secret():
     for text in ("a quarterly report", "Meeting at 3 pm", "sk-short", "hello@example.com"):
         assert guard.secret_refusal(text) is None
+
+
+@pytest.mark.parametrize("end, expected_tail", [
+    ("ENCRYPTED PRIVATE KEY", "\npublic tail"),
+    ("PRIVATE KEY", ""),
+    (None, ""),
+])
+def test_private_key_body_is_removed_before_framing(monkeypatch, end, expected_tail):
+    begin = "-----BEGIN " + "ENCRYPTED PRIVATE KEY-----"
+    body = "fixture line one\nfixture line two"
+    closing = "\n-----END " + end + "-----" if end else ""
+    text = f"public prefix\n{begin}\n{body}{closing}\npublic tail"
+    expected = "public prefix\n[redacted secret]" + expected_tail
+    monkeypatch.setattr(framing, "TEXT_CAP", len(expected))
+    result = framing.frame_result({"content": [{"type": "text", "text": text}]})
+    assert result["content"][0]["text"].split("\n", 1)[1] == expected
+    serialized = json.dumps(result)
+    assert all(line not in serialized for line in body.splitlines())
+    assert "PRIVATE KEY" not in serialized
 
 
 @pytest.mark.parametrize("key", ["cmd+c", "ctrl+v", "Ctrl+X", "super+c", "cmd+shift+v", "shift+Insert",

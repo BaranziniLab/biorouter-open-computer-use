@@ -2,6 +2,8 @@
 import itertools
 import json
 import os
+import selectors
+import shutil
 import signal
 import subprocess
 import sys
@@ -9,12 +11,13 @@ import tempfile
 import threading
 import time
 
-from . import UPSTREAM_VERSION, __version__, tools
+from . import SERVER_NAME, UPSTREAM_VERSION, __version__, tools
 
 START_TIMEOUT = 30.0
 CALL_TIMEOUT = 60.0
 CANCEL_GRACE = 2.0
 PROTOCOL_VERSION = "2025-03-26"
+CREATE_SUSPENDED = 0x00000004
 
 UNCERTAIN = ("The outcome is uncertain: run get_app_state to see what happened before trying again. "
              "Nothing is retried automatically.")
@@ -28,6 +31,17 @@ class Cancelled(Exception):
     pass
 
 
+def _windows_resume_function():
+    import ctypes
+    from ctypes import wintypes
+
+    # Popen closes the initial thread handle. Resume via the process handle.
+    resume = ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes = [wintypes.HANDLE]
+    resume.restype = ctypes.c_long
+    return resume
+
+
 class _WindowsJob:  # pragma: no cover - Windows only
     """A Job Object that ends the helper and everything it started (PowerShell) together."""
 
@@ -35,11 +49,23 @@ class _WindowsJob:  # pragma: no cover - Windows only
         import ctypes
         from ctypes import wintypes
 
-        self.ctypes = ctypes
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                                       wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
         self.kernel32 = kernel32
+        # Popen owns this Windows process handle and keeps it open past process exit.
+        self.process_handle = int(process._handle)
         self.handle = kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise OSError("CreateJobObjectW failed")
@@ -62,18 +88,76 @@ class _WindowsJob:  # pragma: no cover - Windows only
 
         info = EXTENDED()
         info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not kernel32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            raise OSError("SetInformationJobObject failed")
-        process_handle = kernel32.OpenProcess(0x0001 | 0x0100, False, process.pid)  # TERMINATE | SET_QUOTA
-        if not process_handle or not kernel32.AssignProcessToJobObject(self.handle, process_handle):
-            raise OSError("AssignProcessToJobObject failed")
-        kernel32.CloseHandle(process_handle)
+        try:
+            if not kernel32.SetInformationJobObject(self.handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                raise OSError("SetInformationJobObject failed")
+            if not kernel32.AssignProcessToJobObject(self.handle, self.process_handle):
+                raise OSError("AssignProcessToJobObject failed")
+        except Exception:
+            self._close()
+            raise
+
+    def resume(self):
+        if _windows_resume_function()(self.process_handle) < 0:
+            raise OSError("NtResumeProcess failed")
 
     def terminate(self):
-        if self.handle:
-            self.kernel32.TerminateJobObject(self.handle, 1)
-            self.kernel32.CloseHandle(self.handle)
-            self.handle = None
+        import ctypes
+        from ctypes import wintypes
+
+        class ACCOUNTING(ctypes.Structure):
+            _fields_ = [("TotalUserTime", ctypes.c_int64), ("TotalKernelTime", ctypes.c_int64),
+                        ("ThisPeriodTotalUserTime", ctypes.c_int64), ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+                        ("TotalPageFaultCount", wintypes.DWORD), ("TotalProcesses", wintypes.DWORD),
+                        ("ActiveProcesses", wintypes.DWORD), ("TotalTerminatedProcesses", wintypes.DWORD)]
+
+        if not self.handle:
+            return
+        if not self.kernel32.TerminateJobObject(self.handle, 1):
+            raise OSError("TerminateJobObject failed")
+        deadline = time.monotonic() + 2
+        accounting = ACCOUNTING()
+        while True:
+            if not self.kernel32.QueryInformationJobObject(
+                    self.handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None):
+                raise OSError("QueryInformationJobObject failed")
+            if accounting.ActiveProcesses == 0:
+                break
+            if time.monotonic() >= deadline:
+                raise OSError("The helper job still has active processes")
+            time.sleep(0.05)
+        self._close()
+
+    def _close(self):
+        if not self.kernel32.CloseHandle(self.handle):
+            raise OSError("CloseHandle failed")
+        self.handle = None
+
+
+def _posix_group_members(pgid, timeout):
+    rows = subprocess.run(
+        ["/bin/ps", "-ax", "-o", "pid=,pgid=,stat="], capture_output=True, text=True,
+        check=True, timeout=timeout, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    ).stdout.splitlines()
+    return {int(pid): state[0] for pid, group, state in (row.split() for row in rows if row.strip())
+            if group == str(pgid)}
+
+
+def _stop_posix_group(process):
+    # Keep the leader unreaped until the final signal and process-table check.
+    # Its PID pins the identity of the group even after the leader exits.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            break
+        if all(state in "XZ" for state in _posix_group_members(process.pid, 2).values()):
+            break
+        if time.monotonic() >= deadline:
+            raise OSError("The helper process group did not stop")
+        time.sleep(0.05)
+    process.wait(timeout=2)
 
 
 class Helper:
@@ -87,39 +171,38 @@ class Helper:
         self.private_dir = tempfile.mkdtemp(prefix="ocua-")
         self.process = None
         self._job = None
+        self._stop_lock = threading.Lock()
         self._ids = itertools.count(1)
         self._write_lock = threading.Lock()
         self._slots = {}
         self._slots_lock = threading.Lock()
         self._alive = False
         self.server_info = None
-        self.instructions = None
-        self.stderr_tail = []
 
     # -- process lifetime -------------------------------------------------
     def start(self):
         from .payload import helper_environment
 
-        manifest = self.payload.verify()
-        env = helper_environment(self.payload.target, self.environ, self.private_dir, self.payload.namespace())
-        args = [str(self.payload.executable)] + list(manifest.get("args") or ["mcp"])
-        kwargs = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-                      cwd=self.private_dir)
-        if sys.platform == "win32":  # pragma: no cover - Windows only
-            kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        else:
-            kwargs["start_new_session"] = True
-        self.process = subprocess.Popen(args, **kwargs)
-        if sys.platform == "win32":  # pragma: no cover - Windows only
-            try:
-                self._job = _WindowsJob(self.process)
-            except OSError as error:
-                self.log(f"job object unavailable: {error}")
-        self._alive = True
-        threading.Thread(target=self._read_stdout, daemon=True).start()
-        threading.Thread(target=self._read_stderr, daemon=True).start()
         try:
+            manifest = self.payload.verify()
+            env = helper_environment(self.payload.target, self.environ, self.private_dir, self.payload.namespace())
+            args = [str(self.payload.executable)] + manifest["args"]
+            kwargs = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env=env, cwd=self.private_dir)
+            if sys.platform == "win32":  # pragma: no cover - Windows only
+                kwargs["creationflags"] = 0x08000000 | 0x00000200 | CREATE_SUSPENDED
+            else:
+                kwargs["start_new_session"] = True
+            self.process = subprocess.Popen(args, **kwargs)
+            if sys.platform == "win32":  # pragma: no cover - Windows only
+                self._job = _WindowsJob(self.process)
+                self._job.resume()
+            self._alive = True
+            threading.Thread(target=self._read_stdout, args=(self.process.stdout,), daemon=True).start()
             self._handshake()
+        except OSError:
+            self.stop()
+            raise HelperError("The helper could not be started safely. Run setup_status for details.") from None
         except Exception:
             self.stop()
             raise
@@ -129,93 +212,73 @@ class Helper:
         result = self.request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "opencomputeruseagent", "version": __version__},
+            "clientInfo": {"name": SERVER_NAME, "version": __version__},
         }, timeout=START_TIMEOUT)
         info = result.get("serverInfo") or {}
-        if info.get("version") != UPSTREAM_VERSION:
-            raise HelperError(f"The helper reports version {info.get('version')!r}, not {UPSTREAM_VERSION}. "
-                              "Reinstall Open Computer Use Agent.")
+        if not isinstance(info, dict) or info.get("version") != UPSTREAM_VERSION:
+            raise HelperError("The helper reports an unexpected version. "
+                              "Reinstall Open Computer Use for Biorouter.")
         self.server_info = info
-        self.instructions = result.get("instructions")
         self.notify("notifications/initialized", {})
         listed = self.request("tools/list", {}, timeout=START_TIMEOUT)
         problems = tools.schema_mismatches(listed.get("tools") or [])
         if problems:
-            raise HelperError("The helper's tools do not match the pinned contract (" + ", ".join(problems)
-                              + "). Reinstall Open Computer Use Agent.")
+            raise HelperError("The helper's tools do not match the pinned contract. Reinstall Open Computer Use for Biorouter.")
 
     @property
     def alive(self):
-        return self._alive and self.process is not None and self.process.poll() is None
+        # The stdout reader detects a closed pipe. Polling could reap the POSIX group leader.
+        return self._alive
 
     def stop(self):
-        process, self._alive = self.process, False
-        if process is not None and process.poll() is None:
+        with self._stop_lock:
+            self._alive = False
             try:
-                if process.stdin:
-                    process.stdin.close()
-            except OSError:
-                pass
-            if self._job is not None:  # pragma: no cover - Windows only
-                self._job.terminate()
-            elif sys.platform != "win32":
-                for sig, wait in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 2.0)):
-                    try:
-                        os.killpg(process.pid, sig)
-                    except (ProcessLookupError, PermissionError):
-                        break
-                    try:
-                        process.wait(timeout=wait)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-            else:  # pragma: no cover - Windows only
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True,
-                               creationflags=0x08000000)
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        self._fail_pending("The helper stopped. " + UNCERTAIN)
-        try:
-            import shutil
-
-            shutil.rmtree(self.private_dir, ignore_errors=True)
-        except OSError:
-            pass
+                process = self.process
+                if process is not None:
+                    if sys.platform != "win32":
+                        _stop_posix_group(process)
+                    else:
+                        if self._job is not None:
+                            self._job.terminate()
+                            self._job = None
+                        elif process.poll() is None:
+                            process.kill()
+                        if process.poll() is None:
+                            process.wait(timeout=2)
+                    self.process = None
+                shutil.rmtree(self.private_dir, ignore_errors=True)
+            finally:
+                self._fail_pending("The helper stopped. " + UNCERTAIN)
 
     # -- protocol ---------------------------------------------------------
-    def _read_stdout(self):
-        stream = self.process.stdout
+    def _read_stdout(self, stream):
         for raw in iter(stream.readline, b""):
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
             try:
                 message = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 self.log("helper wrote a line that is not JSON")
                 continue
             if not isinstance(message, dict):
                 continue
-            if "id" in message and ("result" in message or "error" in message):
+            request_id = message.get("id")
+            if type(request_id) is int and ("result" in message or "error" in message):
                 with self._slots_lock:
-                    slot = self._slots.get(message["id"])
+                    slot = self._slots.get(request_id)
                 if slot is not None:
                     slot["message"] = message
                     slot["event"].set()
-            elif "id" in message and "method" in message:
-                self._send({"jsonrpc": "2.0", "id": message["id"],
-                            "error": {"code": -32601, "message": "not supported"}})
+            elif type(request_id) in (int, str) and "method" in message:
+                try:
+                    self._send({"jsonrpc": "2.0", "id": request_id,
+                                "error": {"code": -32601, "message": "not supported"}})
+                except HelperError:
+                    break
         self._alive = False
         self._fail_pending("The helper stopped unexpectedly. " + UNCERTAIN)
-
-    def _read_stderr(self):
-        for raw in iter(self.process.stderr.readline, b""):
-            line = raw.decode("utf-8", "replace").rstrip()
-            if line:
-                self.stderr_tail = (self.stderr_tail + [line])[-20:]
-                self.log("helper: " + line[:500])
 
     def _fail_pending(self, reason):
         with self._slots_lock:
@@ -262,9 +325,11 @@ class Helper:
                 raise HelperError(slot["failure"])
             message = slot["message"]
             if "error" in message:
-                error = message["error"] or {}
-                raise HelperError(str(error.get("message") or "The helper refused the request."))
-            return message.get("result") or {}
+                raise HelperError("The helper refused the request. " + UNCERTAIN)
+            result = message.get("result")
+            if not isinstance(result, dict):
+                raise HelperError("The helper returned an invalid response. " + UNCERTAIN)
+            return result
         finally:
             with self._slots_lock:
                 self._slots.pop(request_id, None)
@@ -301,20 +366,91 @@ class Helper:
         return self.request("tools/call", {"name": name, "arguments": arguments}, timeout=timeout, cancel=cancel)
 
 
+def _read_posix_cli(process, args, timeout):
+    # communicate() waits for the leader and frees its PID before group cleanup.
+    deadline = time.monotonic() + timeout
+    chunks = []
+    with selectors.DefaultSelector() as selector:
+        fd = process.stdout.fileno()
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise subprocess.TimeoutExpired(args, timeout)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    # A process can close stdout early. Observe its exit without reaping it so
+    # that cleanup can preserve the natural return code.
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(args, timeout)
+        try:
+            members = _posix_group_members(process.pid, min(remaining, 2))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(args, timeout) from None
+            raise
+        if members.get(process.pid) in ("X", "Z"):
+            return b"".join(chunks)
+        time.sleep(min(remaining, 0.05))
+
+
+def _stop_cli(process, windows, job):
+    try:
+        for attempt in range(2):
+            try:
+                if not windows:
+                    _stop_posix_group(process)
+                    return
+                if job is not None:
+                    job.terminate()
+                elif process.poll() is None:
+                    process.kill()
+                process.wait(timeout=2)
+                return
+            except (OSError, subprocess.SubprocessError):
+                if attempt:
+                    # Readiness has no persistent owner. Use kill-on-close as
+                    # a last attempt and still report unverified cleanup.
+                    if job is not None and job.handle:
+                        job._close()
+                    raise
+    finally:
+        # An unfinished Windows communicate() reader can hold the stream lock.
+        if not windows or process.returncode is not None:
+            process.stdout.close()
+
+
 def run_cli(payload, environ, arguments, timeout=30.0):
     """Run one helper CLI command (`doctor --json`, `doctor`) with the scrubbed environment."""
     from .payload import helper_environment
 
     payload.verify()
     private_dir = tempfile.mkdtemp(prefix="ocua-cli-")
-    env = helper_environment(payload.target, environ, private_dir, payload.namespace())
-    kwargs = dict(capture_output=True, env=env, cwd=private_dir, timeout=timeout)
-    if sys.platform == "win32":  # pragma: no cover - Windows only
-        kwargs["creationflags"] = 0x08000000
     try:
-        completed = subprocess.run([str(payload.executable)] + list(arguments), **kwargs)
-        return completed.returncode, completed.stdout.decode("utf-8", "replace"), completed.stderr.decode("utf-8", "replace")
+        env = helper_environment(payload.target, environ, private_dir, payload.namespace())
+        kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      env=env, cwd=private_dir)
+        windows = sys.platform == "win32"
+        if windows:  # pragma: no cover - Windows only
+            kwargs["creationflags"] = 0x08000000 | CREATE_SUSPENDED  # CREATE_NO_WINDOW
+        else:
+            kwargs["start_new_session"] = True
+        args = [str(payload.executable), *arguments]
+        process = subprocess.Popen(args, **kwargs)
+        job = None
+        try:
+            if windows:
+                job = _WindowsJob(process)
+                job.resume()
+                out, _ = process.communicate(timeout=timeout)
+            else:
+                out = _read_posix_cli(process, args, timeout)
+        finally:
+            _stop_cli(process, windows, job)
+        return process.returncode, out.decode("utf-8", "replace"), ""
     finally:
-        import shutil
-
         shutil.rmtree(private_dir, ignore_errors=True)

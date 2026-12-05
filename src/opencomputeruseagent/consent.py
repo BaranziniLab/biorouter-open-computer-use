@@ -8,12 +8,13 @@ counts, and anything else is a refusal.
 
 A grant is keyed by `_meta["biorouter-session-id"]`. It ends after 15 minutes with no call, when
 the wrapper restarts, when a card is cancelled, or when Biorouter cancels a call of that chat
-(`notifications/cancelled`). Biorouter 1.94.6 sends no cancellation when the person presses Stop
-during an ordinary call (only while a card is open, and on its own timeout), so there Stop cannot
-end a grant; the dispatcher limits what can still run after it instead.
+(`notifications/cancelled`). When Biorouter sends that notification after Stop, the extension
+stops the call, ends access and asks again on the next call that needs it. Without a notification,
+at most the action already running can finish.
 """
 import threading
 import time
+from weakref import WeakValueDictionary
 
 LOOK, ACT = 1, 2
 IDLE_EXPIRY = 15 * 60
@@ -23,8 +24,8 @@ DENY = "Don't allow"
 LOOK_ONLY = "Only allow looking"
 LOOK_AND_ACT = "Allow looking and acting"
 
-FIRST_MESSAGE = "Open Computer Use Agent wants to use the apps on this computer in this chat."
-UPGRADE_MESSAGE = "Open Computer Use Agent wants to act in the apps on this computer in this chat."
+FIRST_MESSAGE = "Open Computer Use for Biorouter wants to use the apps on this computer in this chat."
+UPGRADE_MESSAGE = "Open Computer Use for Biorouter wants to act in the apps on this computer in this chat."
 # The desktop card shows this in full under the field (only the message is folded past its first
 # sentence), and the classic terminal prints it beside the prompt, so it stays short.
 DISCLOSURE = (
@@ -39,22 +40,22 @@ UPGRADE_DISCLOSURE = (
 
 NO_CARD_REFUSAL = (
     "This needs the person's answer in the chat, and this client cannot show the question. Open "
-    "Computer Use Agent works in the Biorouter desktop app, or in the terminal with "
+    "Computer Use for Biorouter works in the Biorouter desktop app, or in the terminal with "
     "BIOROUTER_CLI_CLASSIC=1; scheduled and unattended runs cannot use it."
 )
 CANCELLED_REFUSAL = (
-    "The question was cancelled, so Open Computer Use Agent did nothing. It needs the person's "
+    "The question was cancelled, so Open Computer Use for Biorouter did nothing. It needs the person's "
     "answer in the chat: in the Biorouter desktop app, or in the terminal with "
     "BIOROUTER_CLI_CLASSIC=1. Scheduled and unattended runs cannot use it."
 )
-DECLINED_REFUSAL = "The person did not allow Open Computer Use Agent in this chat, so it did nothing."
-LOOK_ONLY_REFUSAL = ("The person allowed Open Computer Use Agent only to look in this chat, so it did not "
+DECLINED_REFUSAL = "The person did not allow Open Computer Use for Biorouter in this chat, so it did nothing."
+LOOK_ONLY_REFUSAL = ("The person allowed Open Computer Use for Biorouter only to look in this chat, so it did not "
                      "act. Describe what you would do instead, or ask the person.")
-NO_SESSION_REFUSAL = ("This call carries no chat id (_meta biorouter-session-id), so Open Computer Use Agent "
+NO_SESSION_REFUSAL = ("This call carries no chat id (_meta biorouter-session-id), so Open Computer Use for Biorouter "
                       "cannot ask or remember the person's answer. It only works through Biorouter's chats.")
-OTHER_CHAT_REFUSAL = ("Open Computer Use Agent is working for another chat on this computer. Finish there "
+OTHER_CHAT_REFUSAL = ("Open Computer Use for Biorouter is working for another chat on this computer. Finish there "
                       "first; its access ends after 15 minutes without use.")
-SERVE_REFUSAL = ("Open Computer Use Agent does not work in a browser session (biorouter serve): only the "
+SERVE_REFUSAL = ("Open Computer Use for Biorouter does not work in a browser session (biorouter serve): only the "
                  "desktop app or the terminal can answer its question. Use the Biorouter desktop app.")
 
 
@@ -133,13 +134,24 @@ class Grants:
         self.owner = None
         self.can_ask = False
         self._lock = threading.RLock()
-        self._asking = {}
+        self._asking = WeakValueDictionary()
+        self._generation = 0
+        self._ending = False
+        self._cleanup_pending = False
 
     def level(self, session):
         with self._lock:
             self._expire()
             grant = self.grants.get(session)
             return grant.level if grant else 0
+
+    def start_helper(self, session, needed, start):
+        # Publish the helper under the ownership lock. Teardown can then always find it
+        # before another chat or the built-in Copilot takes the desktop.
+        with self._lock:
+            if self.level(session) < needed:
+                raise Refusal(LOOK_ONLY_REFUSAL if needed == ACT else DECLINED_REFUSAL)
+            return start()
 
     def _expire(self):
         now = self.clock()
@@ -153,10 +165,19 @@ class Grants:
 
     def _end_locked(self, session):
         self.grants.pop(session, None)
-        if self.owner == session:
-            self.owner = None
-            self.release_desktop()
-            self.on_owner_end(session)
+        if self.owner == session and not self._ending:
+            self._generation += 1
+            # Keep ownership and the cross-process lock until helper teardown finishes.
+            # The callback may reenter this object, so block new cards during teardown.
+            self._ending = True
+            try:
+                self._cleanup_pending = True
+                self.on_owner_end(session)
+                self.release_desktop()
+                self.owner = None
+                self._cleanup_pending = False
+            finally:
+                self._ending = False
 
     def end(self, session):
         with self._lock:
@@ -164,11 +185,11 @@ class Grants:
 
     def end_all(self):
         with self._lock:
+            self._generation += 1
             for session in list(self.grants):
                 self._end_locked(session)
             if self.owner is not None:
-                self.owner = None
-                self.release_desktop()
+                self._end_locked(self.owner)
 
     def ensure(self, session, needed, cancel=None):
         """Return when `session` may do `needed` (LOOK or ACT); raise Refusal otherwise."""
@@ -179,6 +200,8 @@ class Grants:
         with asking:  # one card at a time per chat; a second call waits for the first answer
             with self._lock:
                 self._expire()
+                if self._cleanup_pending:
+                    raise Refusal(OTHER_CHAT_REFUSAL)
                 grant = self.grants.get(session)
                 if grant and grant.level >= needed:
                     grant.last_used = self.clock()
@@ -198,6 +221,7 @@ class Grants:
                         raise Refusal(BUSY_REFUSAL)
                     self.owner, took_desktop = session, True
                 upgrade = grant is not None
+                generation = self._generation
             try:
                 if cancel is not None and cancel.is_set():
                     response = {"action": "cancel"}  # cancelled while it waited: ask nothing
@@ -207,6 +231,14 @@ class Grants:
                 response = {"action": "decline"}
             allowed = parse_answer(response, upgrade)
             with self._lock:
+                self._expire()
+                if (generation != self._generation or self.owner != session or
+                        (cancel is not None and cancel.is_set())):
+                    # The original reservation no longer owns the desktop. Never let its
+                    # late response create a grant or release a newer owner's lock.
+                    if generation == self._generation and self.owner == session:
+                        self._end_locked(session)
+                    raise Refusal(CANCELLED_REFUSAL)
                 if allowed is None:
                     self._end_locked(session)
                     raise Refusal(CANCELLED_REFUSAL)

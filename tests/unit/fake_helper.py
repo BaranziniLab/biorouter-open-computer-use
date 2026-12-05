@@ -45,10 +45,11 @@ def result_for(name, arguments):
         lines = os.environ.get("FAKE_LIST", "Editor -- Editor [running, pid=4242, window=Doc]").split("|")
         return {"content": [{"type": "text", "text": "\n".join(lines)}]}
     if name == "screen_capture":
-        if arguments.get("list_only"):
-            target = json.loads(os.environ.get("FAKE_CAPTURE_TARGET", '{"title": "Doc", "app": "Editor", "pid": 4242}'))
-            return {"content": [{"type": "text", "text": json.dumps({"windows": [target], "target": target})}]}
-        return {"content": [{"type": "text", "text": "{}"}, {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}]}
+        target = json.loads(os.environ.get("FAKE_CAPTURE_TARGET", '{"id": 1, "title": "Doc", "app": "Editor", "pid": 4242}'))
+        content = [{"type": "text", "text": json.dumps({"windows": [target], "target": target})}]
+        if not arguments.get("list_only"):
+            content.append({"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"})
+        return {"content": content}
     if os.environ.get("FAKE_FAIL") == name:
         return {"content": [{"type": "text", "text": f"{name} failed"}], "isError": True}
     text = STATE.format(app=app_ref, pid=pid, title=os.environ.get("FAKE_TITLE", "Doc"), name=app or "Editor")

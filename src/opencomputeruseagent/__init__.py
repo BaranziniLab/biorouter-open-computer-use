@@ -1,4 +1,4 @@
-"""Open Computer Use Agent: a fallback desktop control extension for Biorouter.
+"""Open Computer Use for Biorouter, a fallback desktop control extension.
 
 A small standard library MCP server (the wrapper) that sits between Biorouter and the Open
 Computer Use helper. It pins the helper's tool contract, scrubs the helper's environment,
@@ -6,9 +6,9 @@ refuses what Biorouter Copilot refuses, asks the person once per chat, and owns 
 lifetime. It runs on Python 3.9 and later and has no runtime dependencies.
 """
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
-DISPLAY_NAME = "Open Computer Use Agent"
+DISPLAY_NAME = "Open Computer Use for Biorouter"
 APP_NAME = "Open Computer Use Agent"
 BUNDLE_IDENTIFIER = "edu.ucsf.baranzinilab.opencomputeruseagent"
 SERVER_NAME = "opencomputeruseagent"
